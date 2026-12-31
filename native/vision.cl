@@ -571,3 +571,121 @@ SIMD kernel void interleave_groups(
         dst[I] = src[(size_t)row * c_out + g * cout_g + c];
     }
 }
+
+// Frozen running-statistics BatchNorm (supports batch = 1, eval_only, and frozen-BN fine-tuning).
+SIMD kernel void bn_eval_fwd(global const bf *x, global const float *gain, global const float *bias,
+        global const float *rm, global const float *rv, float eps, global bf *y,
+        uint n, uint c, global const bf *residual, uint skip, uint relu) {
+    if (I >= n) return;
+    uint j = (c & (c - 1)) == 0 ? (I & (c - 1)) : (I % c);
+    float inv = rsqrt(rv[j] + eps);
+    bf v = pack(fma((wide(x[I]) - rm[j]) * inv, gain[j], bias[j]));
+    if (skip) v = pack(wide(v) + wide(residual[I]));
+    y[I] = (relu && wide(v) <= 0.f) ? 0 : v;
+}
+
+SIMD kernel void bn_eval_bwd_wb(global const bf *x, global const bf *dy, global const bf *out,
+        global const float *rm, global const float *rv, float eps,
+        global float *dg, global float *db, uint rows, uint c, uint relu, uint addg, uint addb) {
+    if (I >= c) return;
+    float mean = rm[I], inv = rsqrt(rv[I] + eps);
+    float sum_g = 0.f, sum_b = 0.f;
+    for (uint r = 0; r < rows; ++r) {
+        size_t pos = (size_t)r * c + I;
+        float u = (relu && !out[pos]) ? 0.f : wide(dy[pos]);
+        float x_hat = (wide(x[pos]) - mean) * inv;
+        sum_b += u;
+        sum_g = fma(u, x_hat, sum_g);
+    }
+    dg[I] = addg ? dg[I] + sum_g : sum_g;
+    db[I] = addb ? db[I] + sum_b : sum_b;
+}
+
+SIMD kernel void bn_eval_bwd_dx(global const bf *dy, global const bf *out,
+        global const float *gain, global const float *rv, float eps,
+        global bf *dx, global bf *dskip, uint n, uint c, uint relu,
+        uint write_dx, uint write_dskip) {
+    if (I >= n) return;
+    uint j = (c & (c - 1)) == 0 ? (I & (c - 1)) : (I % c);
+    bf u_bf = (relu && !out[I]) ? (bf)0 : dy[I];
+    if (write_dskip) dskip[I] = u_bf;
+    if (write_dx) {
+        float scale = gain[j] * rsqrt(rv[j] + eps);
+        dx[I] = pack(wide(u_bf) * scale);
+    }
+}
+
+// 2D spatial upsampling (nearest-neighbor & bilinear with optional align_corners) on NHWC.
+inline float upsample_coord(uint out_i, uint in_n, uint out_n, uint align_corners) {
+    if (in_n <= 1) return 0.f;
+    if (align_corners) return (out_n > 1) ? ((float)out_i * (float)(in_n - 1) / (float)(out_n - 1)) : 0.f;
+    float f = ((float)out_i + 0.5f) * ((float)in_n / (float)out_n) - 0.5f;
+    return fmax(0.f, fmin(f, (float)(in_n - 1)));
+}
+
+SIMD kernel void upsample2d_fwd(global const bf *x, global bf *y,
+        uint total_out, uint h, uint w, uint oh, uint ow, uint c,
+        uint scale_h, uint scale_w, uint bilinear, uint align_corners) {
+    if (I >= total_out) return;
+    uint ch = I % c, pixel = I / c;
+    uint ow_i = pixel % ow, oh_i = (pixel / ow) % oh, b = pixel / (oh * ow);
+    global const bf *xb = x + (size_t)b * h * w * c + ch;
+    if (!bilinear) {
+        uint ih = oh_i / scale_h, iw = ow_i / scale_w;
+        y[I] = xb[((size_t)ih * w + iw) * c];
+        return;
+    }
+    float fy = upsample_coord(oh_i, h, oh, align_corners);
+    float fx = upsample_coord(ow_i, w, ow, align_corners);
+    uint y0 = (uint)floor(fy), y1 = min(y0 + 1u, h - 1u);
+    uint x0 = (uint)floor(fx), x1 = min(x0 + 1u, w - 1u);
+    float wy1 = fy - (float)y0, wy0 = 1.f - wy1;
+    float wx1 = fx - (float)x0, wx0 = 1.f - wx1;
+    float v00 = wide(xb[((size_t)y0 * w + x0) * c]);
+    float v01 = wide(xb[((size_t)y0 * w + x1) * c]);
+    float v10 = wide(xb[((size_t)y1 * w + x0) * c]);
+    float v11 = wide(xb[((size_t)y1 * w + x1) * c]);
+    float val = wy0 * (wx0 * v00 + wx1 * v01) + wy1 * (wx0 * v10 + wx1 * v11);
+    y[I] = pack(val);
+}
+
+SIMD kernel void upsample2d_bwd(global const bf *dy, global bf *dx,
+        uint total_in, uint h, uint w, uint oh, uint ow, uint c,
+        uint scale_h, uint scale_w, uint bilinear, uint align_corners) {
+    if (I >= total_in) return;
+    uint ch = I % c, pixel = I / c;
+    uint iw = pixel % w, ih = (pixel / w) % h, b = pixel / (h * w);
+    global const bf *dyb = dy + (size_t)b * oh * ow * c + ch;
+    float acc = 0.f;
+    if (!bilinear) {
+        uint r0 = ih * scale_h, c0 = iw * scale_w;
+        for (uint dr = 0; dr < scale_h; ++dr)
+            for (uint dc = 0; dc < scale_w; ++dc)
+                acc += wide(dyb[((size_t)(r0 + dr) * ow + (c0 + dc)) * c]);
+        dx[I] = pack(acc);
+        return;
+    }
+    int cr = (h > 1 && align_corners) ? (int)((ih * (oh - 1)) / (h - 1)) : (int)(ih * scale_h);
+    int cc = (w > 1 && align_corners) ? (int)((iw * (ow - 1)) / (w - 1)) : (int)(iw * scale_w);
+    int rad_r = (int)(2 * scale_h + 3), rad_c = (int)(2 * scale_w + 3);
+    uint r_lo = (uint)max(0, cr - rad_r), r_hi = (uint)min((int)oh - 1, cr + rad_r);
+    uint c_lo = (uint)max(0, cc - rad_c), c_hi = (uint)min((int)ow - 1, cc + rad_c);
+    if (h == 1) { r_lo = 0; r_hi = oh - 1; }
+    if (w == 1) { c_lo = 0; c_hi = ow - 1; }
+    for (uint or_i = r_lo; or_i <= r_hi; ++or_i) {
+        float fy = upsample_coord(or_i, h, oh, align_corners);
+        uint y0 = (uint)floor(fy), y1 = min(y0 + 1u, h - 1u);
+        float wy1 = fy - (float)y0, wy0 = 1.f - wy1;
+        float wy = ((y0 == ih) ? wy0 : 0.f) + ((y1 == ih) ? wy1 : 0.f);
+        if (wy == 0.f) continue;
+        for (uint oc_i = c_lo; oc_i <= c_hi; ++oc_i) {
+            float fx = upsample_coord(oc_i, w, ow, align_corners);
+            uint x0 = (uint)floor(fx), x1 = min(x0 + 1u, w - 1u);
+            float wx1 = fx - (float)x0, wx0 = 1.f - wx1;
+            float wx = ((x0 == iw) ? wx0 : 0.f) + ((x1 == iw) ? wx1 : 0.f);
+            if (wx != 0.f)
+                acc = fma(wide(dyb[((size_t)or_i * ow + oc_i) * c]), wy * wx, acc);
+        }
+    }
+    dx[I] = pack(acc);
+}

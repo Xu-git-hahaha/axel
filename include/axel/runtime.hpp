@@ -13,9 +13,9 @@
 #include <functional>
 
 #define AXEL_VERSION_MAJOR 1
-#define AXEL_VERSION_MINOR 0
+#define AXEL_VERSION_MINOR 1
 #define AXEL_VERSION_PATCH 0
-#define AXEL_VERSION "1.0.0"
+#define AXEL_VERSION "1.1.0"
 
 namespace axel {
 void check(ze_result_t result,const char *operation);

@@ -14,7 +14,7 @@ TASKS = {
     "qwen4": ("Qwen4 1B / FineWeb", ("adamw", "muon"), 1024, "tokens", 1),
 }
 LABELS = {"adamw": "AdamW", "sgd": "SGD", "muon": "Muon"}
-STEPS, WARMUP = 32, 5
+STEPS, LONG_STEPS, WARMUP = 32, 1024, 5
 
 
 def require(condition, message):
@@ -22,10 +22,10 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def load(path):
+def load(path, expected_steps=STEPS):
     with path.open(encoding="utf-8") as stream:
         rows = [{k: float(v) for k, v in row.items()} for row in csv.DictReader(stream)]
-    require(len(rows) == STEPS, f"{path}: expected {STEPS} rows")
+    require(len(rows) == expected_steps, f"{path}: expected {expected_steps} rows")
     for i, row in enumerate(rows, 1):
         require(i == row["step"] and all(map(math.isfinite, row.values())), f"{path} step {i}")
         require(min(row[k] for k in ("grad_norm", "train_ms", "learning_rate")) > 0, f"{path} step {i}")
@@ -44,22 +44,29 @@ def collect(task, optimizer):
     _, _, units, _, repeats = TASKS[task]
     folder = DATA / task / optimizer
     runs = [load(folder / f"b70-{n}.csv") for n in range(1, repeats + 1)]
+    long_run = load(folder / "b70-1024.csv", LONG_STEPS)
     ref = load(folder / "rtx4090.csv")
     for run in runs[1:]:
         require(signature(run) == signature(runs[0]), f"Axel replay mismatch in {folder}")
+    require(signature(long_run[:STEPS]) == signature(runs[0]),
+            f"1024-step prefix mismatch in {folder}")
     for x, y in zip(runs[0], ref):
         require(math.isclose(x["learning_rate"], y["learning_rate"], rel_tol=1e-6),
                 f"Learning rate mismatch in {folder}")
+
     # Pool times across runs before taking the reciprocal.
     def speed(parts, column="train_ms"):
         return units * 1000 / mean(r[column] for rows in parts for r in rows[WARMUP:])
 
     a = [r["loss"] for r in runs[0]]
     b = [r["loss"] for r in ref]
+    long_losses = [r["loss"] for r in long_run]
+    long_ms = mean(r["train_ms"] for r in long_run[WARMUP:])
     diff = [x - y for x, y in zip(a, b)]
     result = dict(a=a, b=b, diff=diff, mae=mean(map(abs, diff)), peak=max(map(abs, diff)),
                   native=speed(runs), ref=speed([ref]),
-                  runs=[speed([r]) for r in runs])
+                  runs=[speed([r]) for r in runs],
+                  long_losses=long_losses, long_ms=long_ms, long_speed=speed([long_run]))
     if task == "resnet50":
         result["xpu"] = speed([load(folder / "b70-pytorch.csv")])
     else:
@@ -69,12 +76,24 @@ def collect(task, optimizer):
 
 def summary(results):
     out = ["# Recorded training runs", "",
-           "Rates use steps 6–32. Loss differences use all 32 steps. "
-           "Each link opens the step records for that configuration.", ""]
+           "32-step cross-device comparisons use steps 6–32. "
+           "1,024-step sustained B70 runs use steps 6–1,024. "
+           "Each link opens the step records for that configuration.", "",
+           "## 1,024-step sustained B70 runs", "",
+           "| Workload | Optimizer | Sustained rate (steps 6–1,024) | Mean step | Step 1 loss | Step 512 loss | Step 1,024 loss |",
+           "|:--|:--|--:|--:|--:|--:|--:|"]
+    for task, (title, opts, _, unit, _) in TASKS.items():
+        for opt in opts:
+            r = results[task][opt]
+            ll = r["long_losses"]
+            out.append(f"| {title} | [{LABELS[opt]}]({task}/{opt}/b70-1024.csv) | "
+                       f"{r['long_speed']:,.2f} {unit}/s | {r['long_ms']:.2f} ms | "
+                       f"{ll[0]:.6f} | {ll[511]:.6f} | {ll[-1]:.6f} |")
+    out += ["", "![1,024-step sustained training loss on B70](long1024.svg)", ""]
     for task, (title, opts, _, unit, repeats) in TASKS.items():
-        out += [f"## {title}", "",
-                f"Throughput in {unit}/s. The ratio divides Axel 1.0 on B70 by the RTX 4090 reference.", "",
-                "| Optimizer | B70 · Axel 1.0 | RTX 4090 | Ratio | Individual B70 runs |",
+        out += [f"## {title} (32-step reference window)", "",
+                f"Throughput in {unit}/s. The ratio divides Axel 1.1 on B70 by the RTX 4090 reference.", "",
+                "| Optimizer | B70 · Axel 1.1 | RTX 4090 | Ratio | Individual B70 runs |",
                 "|:--|--:|--:|--:|--:|"]
         for opt in opts:
             r = results[task][opt]
@@ -89,9 +108,9 @@ def summary(results):
                        f"{r['mae']:.6f} | {r['peak']:.6f} |")
         out += ["", f"![Per-step loss and signed difference for {title}]({task}.svg)", ""]
         if repeats > 1:
-            out += ["All repeated B70 trials match on every logged loss, gradient norm and learning rate.", ""]
+            out += ["All repeated B70 trials and the 1,024-step trace prefix match on every logged loss, gradient norm and learning rate.", ""]
         if task == "resnet50":
-            out += ["| Optimizer | B70 PyTorch XPU | B70 · Axel 1.0 |",
+            out += ["| Optimizer | B70 PyTorch XPU | B70 · Axel 1.1 |",
                     "|:--|--:|--:|"]
             for opt in opts:
                 r = results[task][opt]
@@ -173,12 +192,68 @@ def plot(task, series):
     return "\n".join(svg + ["</g></svg>", ""])
 
 
+def plot_long(results):
+    """Plot all 1,024 measured steps on B70 for ResNet-50 and Qwen4 1B."""
+    blue, teal = "#003F88", "#0F766E"
+    ink, muted, grid = "#18202B", "#475569", "#DCE3EB"
+    svg = ['<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="460" viewBox="0 0 1200 460" '
+           'role="img" aria-labelledby="title description">',
+           '<title id="title">Intel Arc Pro B70 · 1,024-step sustained training loss</title>',
+           '<desc id="description">All 1,024 training steps on B70 for ResNet-50 / CIFAR-10 '
+           'and Qwen4 1B / FineWeb without smoothing.</desc>',
+           '<rect width="1200" height="460" rx="18" fill="#FFFFFF"/>',
+           '<g font-family="DejaVu Sans,Arial,sans-serif">']
+
+    def text(x, y, label, size=16, fill=muted, weight=400, anchor="start"):
+        svg.append(f'<text x="{x:g}" y="{y:g}" text-anchor="{anchor}" font-size="{size}" '
+                   f'font-weight="{weight}" fill="{fill}">{escape(str(label))}</text>')
+
+    def line(x1, y1, x2, y2, color=grid, width=1):
+        svg.append(f'<line x1="{x1:g}" y1="{y1:g}" x2="{x2:g}" y2="{y2:g}" stroke="{color}" '
+                   f'stroke-width="{width}"/>')
+
+    text(36, 48, "Intel Arc Pro B70 · 1,024-step sustained training", 26, ink, 700)
+    text(36, 78, "All 1,024 steps   /   Axel 1.1   /   no smoothing", 17)
+    line(36, 99, 1164, 99)
+
+    panels = [
+        ("resnet50", "ResNet-50 / CIFAR-10", 0.0, 4.0, (("adamw", blue), ("sgd", teal))),
+        ("qwen4", "Qwen4 1B / FineWeb", 5.0, 13.0, (("adamw", blue), ("muon", teal))),
+    ]
+    for idx, (task, title, lo, hi, pairs) in enumerate(panels):
+        left = 95 + idx * 585
+        width = 478
+        right = left + width
+        x = lambda i: left + i * width / (LONG_STEPS - 1)
+        y = lambda value: 380 - 216 * (value - lo) / (hi - lo)
+        text(left, 134, title, 21, ink, 700)
+        for lx, (opt, color) in enumerate(pairs):
+            ox = right - (len(pairs) - lx) * 118
+            line(ox, 128, ox + 26, 128, color, 3.2)
+            text(ox + 34, 133, LABELS[opt], 15, ink, 600)
+        for j in range(5):
+            val = lo + j * (hi - lo) / 4
+            line(left, y(val), right, y(val))
+            text(left - 14, y(val) + 5, f"{val:g}", anchor="end")
+        for i in (0, 255, 511, 767, 1023):
+            line(x(i), 164, x(i), 380)
+            text(x(i), 408, i + 1, anchor="middle")
+        for opt, color in pairs:
+            vals = results[task][opt]["long_losses"]
+            require(min(vals) >= lo and max(vals) <= hi, f"1024-step plot bounds exceeded for {task} {opt}")
+            pts = " ".join(f"{x(i):.2f},{y(v):.2f}" for i, v in enumerate(vals))
+            svg.append(f'<polyline points="{pts}" fill="none" stroke="{color}" stroke-width="2.0" '
+                       f'stroke-linecap="round" stroke-linejoin="round"/>')
+        text(left + width / 2, 438, "Training step", anchor="middle")
+    return "\n".join(svg + ["</g></svg>", ""])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="Fail if committed reports are out of date")
     args = parser.parse_args()
     results = {t: {o: collect(t, o) for o in vals[1]} for t, vals in TASKS.items()}
-    artifacts = {"README.md": summary(results)}
+    artifacts = {"README.md": summary(results), "long1024.svg": plot_long(results)}
     for task, series in results.items():
         artifacts[task + ".svg"] = plot(task, series)
     for name, text in artifacts.items():

@@ -20,7 +20,7 @@ RECIPES = {
 }
 
 
-def parse(stdout):
+def parse(stdout, steps):
     rows = []
     for line in stdout.splitlines():
         fields = line.split()
@@ -32,8 +32,8 @@ def parse(stdout):
         if not all(map(math.isfinite, (loss, norm, lr, elapsed))) or min(norm, lr, elapsed) <= 0:
             raise ValueError(f"Invalid metrics at step {fields[0]}")
         rows.append(fields)
-    if len(rows) != STEPS:
-        raise ValueError(f"Expected {STEPS} steps, got {len(rows)}")
+    if len(rows) != steps:
+        raise ValueError(f"Expected {steps} steps, got {len(rows)}")
     return rows
 
 
@@ -42,8 +42,11 @@ def main():
     parser.add_argument("task", choices=RECIPES)
     parser.add_argument("optimizer", choices=["adamw", "sgd", "muon"])
     parser.add_argument("data", type=Path, help="CIFAR binary batch or little-endian int32 token stream")
+    parser.add_argument("--steps", type=int, default=STEPS, help="Number of training steps (default: 32)")
     parser.add_argument("--initial", help="FP32 initialization file or '-' for a pipe. Default: C++ seed 42")
     args = parser.parse_args()
+    if args.steps <= SKIP:
+        parser.error(f"--steps must exceed warmup ({SKIP})")
     program, methods, units, unit, expected = RECIPES[args.task]
     if args.optimizer not in methods:
         parser.error(f"{args.task} supports {', '.join(methods)}")
@@ -52,17 +55,17 @@ def main():
         parser.error("Run bash build.sh at the project root first.")
     data = args.data.resolve(strict=True)
     vision = args.task == "resnet50"
-    count = 3073 * 10000 if vision else 4 * (STEPS * units + 1)
+    count = 3073 * 10000 if vision else 4 * (args.steps * units + 1)
     cmd = [str(exe), args.optimizer]
     if vision:
-        cmd.extend([str(data), str(STEPS), str(units)])
+        cmd.extend([str(data), str(args.steps), str(units)])
     else:
-        cmd.append(str(STEPS))
+        cmd.append(str(args.steps))
     with data.open("rb") as source:
         digest = hashlib.sha256(source.read(count)).hexdigest()
         source.seek(0)
         print("Input SHA-256:", digest, file=sys.stderr)
-        if digest != expected:
+        if args.steps == STEPS and digest != expected:
             print("Input differs from the published fixture.", file=sys.stderr)
         inherited = ()
         if args.initial == "-":
@@ -77,13 +80,13 @@ def main():
         finally:
             for fd in inherited:
                 os.close(fd)
-    rows = parse(result.stdout)
+    rows = parse(result.stdout, args.steps)
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(["step", "loss", "grad_norm", "learning_rate", "train_ms"])
     writer.writerows(rows)
     timed = rows[SKIP:]
     ms = sum(float(row[-1]) for row in timed) / len(timed)
-    print(f"{args.task} {args.optimizer}  steps {SKIP + 1}–{STEPS}  {ms:.4f} ms/step  "
+    print(f"{args.task} {args.optimizer}  steps {SKIP + 1}–{args.steps}  {ms:.4f} ms/step  "
           f"{units * 1000 / ms:.2f} {unit}/s", file=sys.stderr)
 
 

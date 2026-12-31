@@ -432,13 +432,41 @@ SIMD kernel void delta_unpad_f32(global const float *src, global float *dst,
     dst[i] = src[((size_t)b * seq_pad + t) * cols + c];
 }
 
+// 2D (sequence + head_width) causal & channel pad/unpad with optional output/adjoint scaling
+// so ANY 1 <= head_width <= 128 and ANY sequence >= 1 executes through the Xe2 nGEN DeltaBlock.
+SIMD kernel void delta_pad_heads_2d(global const bf *src, global bf *dst,
+                                    uint total_dst, uint seq, uint seq_pad,
+                                    uint num_heads, uint d, uint d_pad, float scale) {
+    uint i = get_global_id(0);
+    if (i >= total_dst) return;
+    uint c = i % d_pad, tmp = i / d_pad, h_id = tmp % num_heads, row_p = tmp / num_heads;
+    uint b = row_p / seq_pad, t = row_p % seq_pad;
+    if (t < seq && c < d) {
+        bf val = src[(((size_t)b * seq + t) * num_heads + h_id) * d + c];
+        dst[i] = (scale == 1.f) ? val : pack(wide(val) * scale);
+    } else {
+        dst[i] = 0;
+    }
+}
+
+SIMD kernel void delta_unpad_heads_2d(global const bf *src, global bf *dst,
+                                      uint total_dst, uint seq, uint seq_pad,
+                                      uint num_heads, uint d, uint d_pad, float scale) {
+    uint i = get_global_id(0);
+    if (i >= total_dst) return;
+    uint c = i % d, tmp = i / d, h_id = tmp % num_heads, row = tmp / num_heads;
+    uint b = row / seq, t = row % seq;
+    bf val = src[(((size_t)b * seq_pad + t) * num_heads + h_id) * d_pad + c];
+    dst[i] = (scale == 1.f) ? val : pack(wide(val) * scale);
+}
+
 // High-occupancy SLM-resident causal gated delta-rule forward & backward for 1 <= d <= 128
-// (8 subgroups / 128 threads per workgroup, state S / adjoint dS kept in bank-conflict-free SLM).
+// (supports varlen packed sequences via doc_ids resetting state across document boundaries).
 SIMD __attribute__((reqd_work_group_size(128,1,1)))
 kernel void delta_general_fwd128(
     global const bf *qkv, global const bf *beta, global const float *gate,
-    global bf *out, global float *states,
-    uint batches, uint seq, uint heads, uint hv, uint d) {
+    global const int *doc_ids, global bf *out, global float *states,
+    uint batches, uint seq, uint heads, uint hv, uint d, uint has_docs) {
     local float l_S[128 * 129];
     local float l_q[128], l_k[128], l_red1[8], l_red2[8];
     uint b_vh = get_group_id(0), lid = get_local_id(0), sg = get_sub_group_id(), lane = LANE;
@@ -455,6 +483,7 @@ kernel void delta_general_fwd128(
 
     for (uint t = 0; t < seq; ++t) {
         uint row = b * seq + t;
+        bool reset = has_docs && t > 0 && (doc_ids[row] != doc_ids[row - 1]);
         global const bf *row_qkv = qkv + (size_t)row * qkv_cols;
         global const bf *q_raw = row_qkv + kh * d;
         global const bf *k_raw = row_qkv + (heads + kh) * d;
@@ -478,7 +507,7 @@ kernel void delta_general_fwd128(
 
         if (lid < d) {
             uint j = lid;
-            float alpha = exp(gate[row * hv + vh]);
+            float alpha = reset ? 0.f : exp(gate[row * hv + vh]);
             float bt = wide(beta[row * hv + vh]);
             global float *S_curr = S + (size_t)(t + 1) * d * d;
             float sk = 0.f;
@@ -501,9 +530,9 @@ kernel void delta_general_fwd128(
 SIMD __attribute__((reqd_work_group_size(128,1,1)))
 kernel void delta_general_bwd128(
     global const bf *qkv, global const bf *beta, global const float *gate,
-    global const float *states, global const bf *dy,
+    global const int *doc_ids, global const float *states, global const bf *dy,
     global float *dqk_vh, global float *dv_part, global bf *dbeta, global float *dgate,
-    uint batches, uint seq, uint heads, uint hv, uint d) {
+    uint batches, uint seq, uint heads, uint hv, uint d, uint has_docs) {
     local float l_dS[128 * 129];
     local float l_q[128], l_k[128], l_u[128], l_du[128], l_dy[128], l_dq[128], l_dk[128];
     local float l_red1[8], l_red2[8];
@@ -518,6 +547,7 @@ kernel void delta_general_bwd128(
 
     for (int t = (int)seq - 1; t >= 0; --t) {
         uint row = b * seq + (uint)t;
+        bool reset = has_docs && t > 0 && (doc_ids[row] != doc_ids[row - 1]);
         global const bf *row_qkv = qkv + (size_t)row * qkv_cols;
         global const bf *q_raw = row_qkv + kh * d;
         global const bf *k_raw = row_qkv + (heads + kh) * d;
@@ -539,7 +569,7 @@ kernel void delta_general_bwd128(
         }
         barrier(CLK_LOCAL_MEM_FENCE);
 
-        float alpha = exp(gate[row * hv + vh]);
+        float alpha = reset ? 0.f : exp(gate[row * hv + vh]);
         float bt = wide(beta[row * hv + vh]);
         global const float *S_prev = S + (size_t)t * d * d;
         global const float *S_curr = S + (size_t)(t + 1) * d * d;
@@ -597,7 +627,7 @@ kernel void delta_general_bwd128(
         if (lane == 0) { l_red1[sg] = dbs; l_red2[sg] = dgs; }
         barrier(CLK_LOCAL_MEM_FENCE);
         float db_tot = sub_group_reduce_add(lane < 8 ? l_red1[lane] : 0.f);
-        float dg_tot = sub_group_reduce_add(lane < 8 ? l_red2[lane] : 0.f);
+        float dg_tot = reset ? 0.f : sub_group_reduce_add(lane < 8 ? l_red2[lane] : 0.f);
         if (lid == 0) {
             dbeta[row * hv + vh] = pack(db_tot);
             dgate[row * hv + vh] = dg_tot;

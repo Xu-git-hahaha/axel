@@ -4,9 +4,9 @@
 
 **Axel 是面向 Intel GPU 的通用训练引擎。** 用 C++17 [定义模型和损失函数](examples/train.cpp)，选择 AdamW、SGD 或 Muon，每个批次调用一次 `Tape::step()`。Axel 通过自动微分构建反向传播计算图，把前向计算、反向传播、梯度裁剪和参数更新记录到同一份 Level Zero 命令列表中，后续批次直接重放。
 
-Axel 1.0 支持在单张 Intel Arc Pro B70 上进行固定形状的 BF16 训练。我们用 ResNet-50 做图像分类，用 Qwen4 1B 做语言模型预训练。在[四组各 32 步的端到端测试](#单卡训练实测)中，Axel 的吞吐量达到 RTX 4090 上 PyTorch 对应实测值的 81.60% 至 105.93%。
+Axel 1.1 支持在单张 Intel Arc Pro B70 上进行通用 BF16 训练与评估，涵盖多 `Tape` 形状分桶共享 `Optimizer`、多文档变长序列打包（`doc_ids` 与动态 `pos_ids` RoPE）、N 维张量视图与四维轴置换，以及支持 `> INT32_MAX` 超大虚拟词表矩阵的分块融合 `linear_token_loss`。我们用 ResNet-50 做图像分类，用 Qwen4 1B 做语言模型预训练：在[四组 32 步端到端对照测试](#单卡训练实测)中，Axel 吞吐量达到 RTX 4090 上 PyTorch 实测值的 81.63% 至 105.88%，并在 [1,024 步持续长测](#1024-步持续训练长测)中保持稳定吞吐与收敛。
 
-[English](README.md) · [发布包 v1.0.0](https://github.com/Xu-git-hahaha/axel/releases/tag/v1.0.0) · [B70 测试脚本](benchmarks/run_b70.py) · [逐步数据与计算方法](benchmarks/README.md)
+[English](README.md) · [发布包 v1.1.0](https://github.com/Xu-git-hahaha/axel/releases/tag/v1.1.0) · [B70 测试脚本](benchmarks/run_b70.py) · [逐步数据与计算方法](benchmarks/README.md)
 
 ## 构建与运行
 
@@ -21,6 +21,7 @@ build/streams
 build/sequence
 build/vision
 build/generality
+build/infra
 build/train adamw 6
 build/train muon 6
 ```
@@ -29,14 +30,25 @@ build/train muon 6
 
 ## 单卡训练实测
 
-| 训练任务 | 优化器 | B70 · Axel 1.0 | RTX 4090 · PyTorch | B70 / 4090 |
+| 训练任务 | 优化器 | B70 · Axel 1.1 | RTX 4090 · PyTorch | B70 / 4090 |
 |:--|:--|--:|--:|--:|
-| ResNet-50 · CIFAR-10 | AdamW | 26,332.17 图/秒 | 25,948.49 图/秒 | **101.48%** |
-| ResNet-50 · CIFAR-10 | SGD | 27,434.98 图/秒 | 25,898.24 图/秒 | **105.93%** |
-| Qwen4 1B · FineWeb | AdamW | 9,303.22 tokens/s | 11,400.85 tokens/s | **81.60%** |
-| Qwen4 1B · FineWeb | Muon | 4,524.04 tokens/s | 4,458.86 tokens/s | **101.46%** |
+| ResNet-50 · CIFAR-10 | AdamW | 26,232.11 图/秒 | 25,948.49 图/秒 | **101.09%** |
+| ResNet-50 · CIFAR-10 | SGD | 27,422.04 图/秒 | 25,898.24 图/秒 | **105.88%** |
+| Qwen4 1B · FineWeb | AdamW | 9,306.84 tokens/s | 11,400.85 tokens/s | **81.63%** |
+| Qwen4 1B · FineWeb | Muon | 4,523.65 tokens/s | 4,458.86 tokens/s | **101.45%** |
 
 使用 BF16。每项截取前 32 步，吞吐按第 6 至 32 步的总工作量除以总训练时间计算。ResNet-50 使用原始 32×32 图像，batch 128，B70 合并三次运行。Qwen4 按 1×1024 从零训练。其余各项只有一次记录。两台机器分开测试，4090 使用此前保存的优化版记录。接近持平的差距需要更多独立测试确认。
+
+### 1,024 步持续训练长测
+
+| 训练任务 | 优化器 | 持续吞吐（第 6–1,024 步） | 平均单步耗时 | 第 1 步损失 | 第 512 步损失 | 第 1,024 步损失 |
+|:--|:--|--:|--:|--:|--:|--:|
+| ResNet-50 · CIFAR-10 | AdamW | 26,295.32 图/秒 | 4.87 ms | 2.552857 | 0.913825 | 0.236331 |
+| ResNet-50 · CIFAR-10 | SGD | 27,058.03 图/秒 | 4.73 ms | 2.552857 | 2.256922 | 2.025882 |
+| Qwen4 1B · FineWeb | AdamW | 9,234.11 tokens/s | 110.89 ms | 12.528058 | 6.512765 | 6.424461 |
+| Qwen4 1B · FineWeb | Muon | 4,437.49 tokens/s | 230.76 ms | 12.528058 | 6.455682 | 6.363317 |
+
+![B70 1,024 步持续训练损失曲线](benchmarks/results/long1024.svg)
 
 下图保留每个训练步。上半部分是两张卡的训练损失，下半部分是 B70 减去 4090 的逐步差值。相同输入下，B70 多次重放记录的逐步损失、裁剪前梯度范数和学习率一致。两张卡的数值有差异，32 步也不足以判断最终精度和长期收敛。
 
@@ -56,7 +68,7 @@ build/resnet50 adamw cifar-10-batches-bin/data_batch_1.bin 32 128
 build/resnet50 sgd   cifar-10-batches-bin/data_batch_1.bin 32 128
 ```
 
-程序按文件顺序读取连续且不重复的样本，做通道标准化，不用随机增强。批量大小取 32 到 256 之间的 32 的倍数，总样本数不超过 10,000。默认使用种子 42，卷积按 Kaiming 正态分布初始化。最后还可附加一个初值文件，按注册顺序写入小端 FP32。每个卷积块依次读取 OHWI 卷积权重、归一化缩放和平移，主分支在投影捷径之前。最后读取分类头的行主序矩阵和偏置。
+程序按文件顺序读取样本（超过单文件样本数时自动跨 epoch 循环），做通道标准化，不用随机增强。批量大小支持 `1..1024` 的任意整数。默认使用种子 42，卷积按 Kaiming 正态分布初始化。最后还可附加一个初值文件，按注册顺序写入小端 FP32。每个卷积块依次读取 OHWI 卷积权重、归一化缩放和平移，主分支在投影捷径之前。最后读取分类头的行主序矩阵和偏置。
 
 两个优化器均用 BF16 卷积、FP32 主权重和优化器状态、全局梯度范数上限 1、权重衰减 0.0005。AdamW 学习率 0.001，两个动量系数为 0.9 和 0.95。SGD 学习率 0.01，动量 0.9，采用耦合 L2 正则化。两者均无预热学习率。程序记录每步的交叉熵、裁剪前梯度范数、学习率和毫秒数。默认剔除前 5 步的耗时，计时涵盖批次传输、前向、反向、参数更新和同步读取指标，排除数据准备和建图。短测用于比较训练速度，不保存检查点。
 
@@ -114,9 +126,9 @@ g++ -std=c++17 -pthread -Iinclude examples/train.cpp build/libaxel.a -lze_loader
 
 ## 范围
 
-包含任意尺寸 XMX 矩阵乘（含尾块与可选 `autotune`）、`bmm`、`LayerNorm`、`GroupNorm`、`GELU`、SwiGLU、分组与门控 RMSNorm、`transpose`/`permute3d`/`concat`/`slice`、二维广播逐元素运算、泛化二维卷积（支持分组、空洞、非方形核与直接 Depthwise）、门控残差、共享词嵌入、损失和优化器。[门控残差测试](tests/streams.cpp) 与 [通用性测试](tests/generality.cpp) 逐项核对融合与参考实现的结果。Xe2 XMX 指令由 C++ 生成，其他设备算子采用 OpenCL C 离线编译。构建与运行均不依赖 PyTorch、Triton 或 oneDNN 运行库。
+包含任意尺寸 XMX 矩阵乘（含硬件感知动态 Split-K、超深 `K >= 65536` 分块归约、尾块 DPAS 与可选 `autotune`）、多 `Tape` 共享 `Optimizer`（`Tape::bind`）与 `Parameter::read_floats` / `write_floats`、N 维 `Shape`（`reshape`、1D–4D `permute`）、`O(1)` 显存 Philox `dropout`、`softmax`/`log_softmax`、轴归约 `reduce_sum`/`reduce_mean`/`reduce_max`、`clamp`/`masked_fill`/`where`、`bmm`、`LayerNorm`、`GroupNorm`、`GELU`、SwiGLU、分组与门控 RMSNorm、`concat`/`slice`、二维广播逐元素运算、`conv1d`、泛化 `conv2d`（分组、空洞、非方形核与直接 Depthwise）、`conv_transpose2d`、`upsample2d`、冻结统计量 `batch_norm`（支持 `batch = 1` 推理与冻结微调）、门控残差、共享词嵌入、分块超长序列 `linear_token_loss`（支持 `> INT32_MAX` 虚拟词表矩阵）及三类优化器。[门控残差测试](tests/streams.cpp)、[通用性测试](tests/generality.cpp) 与 [基础设施测试](tests/infra.cpp) 逐项核对前反向结果。Xe2 XMX 指令由 C++ 生成，其他设备算子采用 OpenCL C 离线编译。构建与运行均不依赖 PyTorch、Triton 或 oneDNN 运行库。
 
-本版面向单卡固定形状图重放。[序列测试](tests/sequence.cpp) 与 [通用性测试](tests/generality.cpp) 覆盖因果卷积、任意组宽 `gated_rms`、分块递归 `delta_rule`（64 对齐且头宽 64/128 走 nGEN 快路径，任意序列长度与 1..256 头宽自动走因果对齐或通用内核）以及分组查询注意力（既支持 `index_mask` 稀疏掩码路径，也支持不落 `T×T` 矩阵、`O(T)` 显存的 BF16 XMX `flash_attention`，支持无掩码因果/全注意力与 4k+ 长序列）。各算子按需自动加载 `build/` 下对应设备模块。
+本版面向单卡图重放，多形状分桶可通过多个 `Tape` 绑定同一个 `Optimizer` 实现零权重拷贝切换。[序列测试](tests/sequence.cpp)、[通用性测试](tests/generality.cpp) 与 [基础设施测试](tests/infra.cpp) 覆盖因果卷积（含 `doc_ids` 多文档隔离）、任意组宽 `gated_rms`、分块递归 `delta_rule`（`1..128` 任意头宽与任意序列长度均通过二维因果/通道对齐自动进入 Xe2 nGEN `DeltaBlock` 快路径，传入 `doc_ids` 时进入多文档隔离内核）、动态 `pos_ids` 旋转位置编码，以及分组查询注意力（既支持任意序列长度/压缩比的 `index_mask` 稀疏掩码，也支持 128 线程 `64×32` 双步 XMX `flash_attention` 与 `doc_ids` 变长打包）。各算子按需自动加载 `build/` 下对应设备模块。
 
 递归内核按八个相邻值通道划分工作。每个子组在寄存器中保留 FP32 状态，按原顺序执行 XMX 点积。同一组键和值的缩放结果可供多个输出行复用。反向传播保留值梯度、键梯度及状态梯度各自的舍入顺序。头数和行跨度不满足直接生成条件时，库使用离线编译的内核。
 

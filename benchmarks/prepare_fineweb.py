@@ -75,7 +75,7 @@ class RangeReader(io.RawIOBase):
         return data
 
 
-def encode(source, raw):
+def encode(source, raw, count=COUNT):
     from tokenizers import Tokenizer
     import pyarrow.parquet as pq
 
@@ -89,24 +89,29 @@ def encode(source, raw):
     tok.encode_special_tokens = True
     ids = []
     pf = pq.ParquetFile(source, pre_buffer=False)
-    for batch in pf.iter_batches(batch_size=16, row_groups=[0], columns=["text"], use_threads=False):
+    groups = [0] if count <= COUNT else list(range(pf.num_row_groups))
+    for batch in pf.iter_batches(batch_size=16, row_groups=groups, columns=["text"], use_threads=False):
         for doc in tok.encode_batch(batch.column(0).to_pylist(), add_special_tokens=False):
             ids.extend(doc.ids)
             ids.append(EOS)
-            if len(ids) >= COUNT:
-                return struct.pack(f"<{COUNT}i", *ids[:COUNT])
-    raise ValueError("Not enough tokens in the first row group")
+            if len(ids) >= count:
+                return struct.pack(f"<{count}i", *ids[:count])
+    raise ValueError("Not enough tokens in the Parquet shard")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--steps", type=int, default=32, help="Number of 1024-token steps (default: 32)")
     parser.add_argument("--tokenizer", type=Path, help="Local tokenizer.json at the pinned revision")
     parser.add_argument("--parquet", type=Path, help="Local 000_00000.parquet at the pinned revision")
     parser.add_argument("--origin", default="https://huggingface.co", help="Hugging Face endpoint")
     args = parser.parse_args()
+    if args.steps < 1:
+        parser.error("--steps must be >= 1")
     if args.output.exists():
         parser.error("Choose a new output file")
+    count = args.steps * 1024 + 1
     import requests
 
     origin = args.origin.rstrip("/")
@@ -120,12 +125,13 @@ def main():
             response.raise_for_status()
             raw = response.content
         with (args.parquet.open("rb") if args.parquet else RangeReader(session, data_url)) as source:
-            result = encode(source, raw)
-    if hashlib.sha256(result).hexdigest() != IDS_SHA:
+            result = encode(source, raw, count=count)
+    digest = hashlib.sha256(result).hexdigest()
+    if count == COUNT and digest != IDS_SHA:
         raise ValueError("Token stream differs from the published fixture")
     with args.output.open("xb") as out:
         out.write(result)
-    print(COUNT, "tokens", IDS_SHA)
+    print(count, "tokens", digest)
 
 
 if __name__ == "__main__":

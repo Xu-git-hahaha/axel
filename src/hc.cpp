@@ -49,6 +49,26 @@ int reduction_planes(Op op,int m,int k,int n,int batch) {
 bool Ops::split(Op op,int m,int k,int n,const BF16* a,const BF16* b,BF16* c,
                 int side,const BF16* v,BF16* z,int batches) {
     int parts=reduction_planes(op,m,k,n,batches);
+    const int cores=int(graph.device().xe_cores());
+    if(parts==1 && batches==1 && k>=2560) {
+        if(!side && ((op==Op::NT && n<=16 && m%8==0) || (op==Op::TN && m<=16 && n%16==0))) {
+            int groups=op==Op::NT?m/8:n/8;
+            if(groups<cores*2) {
+                for(int p:{8,4,2}) {
+                    if(k%(p*16)==0 && k/p>=256 && groups*(p/2)<=cores*2) {parts=p;break;}
+                }
+            }
+        } else if(!side && m%64==0 && n%64==0 && m<65536) {
+            int base_wgs=(m/64)*(n/64);
+            if(base_wgs>0 && base_wgs<cores) {
+                for(int p:{8,4,2}) {
+                    if(k%(p*32)==0 && k/p>=512 && int64_t(p)*m*n<(1LL<<31) && base_wgs*(p/2)<=cores) {
+                        parts=p;break;
+                    }
+                }
+            }
+        }
+    }
     auto finish=[&](const float* src,BF16* dst) {
         if(m*n%4==0 && uintptr_t(dst)%8==0)
             dispatch("dense_planes",128,{divup(m*n,512)},src,dst,m*n/4,parts);
@@ -179,20 +199,20 @@ std::pair<Tensor&,Tensor*> Tape::gated(Tensor& x,Tensor& down,Tensor& up,int str
         a=&pair.first;b=&pair.second;
     }else a=&linear(x,down);
     auto& low=silu(*a,float(streams));
-    if((streams!=4 && streams!=2) || rows%128 || rows>65536 || k%32 || k<160 || k>256 ||
-        width%128 || width<128 || width>8192) {
-        // Generalized XMX fused projected-mixture path for arbitrary stream counts & ranks
-        // without materializing the [rows, streams * width] intermediate logits tensor.
-        if(streams>=2 && streams<=16 && rows%8==0 && width%16==0 && k%16==0) {
+    if((streams!=4 && streams!=2) || rows%128 || rows>1048576 || k%32 || k<64 || k>512 ||
+        width%128 || width<128 || width>32768) {
+        // Generalized SLM-tiled XMX fused projected-mixture path for arbitrary stream counts,
+        // arbitrary row/column/rank dimensions, without materializing [rows, streams * width].
+        if(streams>=2) {
             auto& y=output(rows,width,x.requires_grad||low.requires_grad||up.requires_grad);
-            Grid fgrid{uint32_t(width/16),uint32_t(rows/8)};
-            ops.dispatch("gated_mix_fwd",16,fgrid,low.data,up.data,x.data,y.data,
+            Grid fgrid{divup(uint32_t(width),32u),divup(uint32_t(rows),32u)};
+            ops.dispatch("gated_mix_fwd",128,fgrid,low.data,up.data,x.data,y.data,
                          uint32_t(rows),uint32_t(k),uint32_t(width),uint32_t(streams));
             vjp.emplace_back([this,&low,&x,&up,&y,streams,width,rows,k,fgrid]{
                 if(!written.count(y.grad))return;
                 auto dx=destination(x);
                 auto dz=graph.temporary<BF16>(2,x.size());
-                ops.dispatch("gated_mix_bwd",16,fgrid,low.data,up.data,x.data,y.grad,dx,dz,
+                ops.dispatch("gated_mix_bwd",128,fgrid,low.data,up.data,x.data,y.grad,dx,dz,
                              uint32_t(rows),uint32_t(k),uint32_t(width),uint32_t(streams));
                 receive(x,dx);
                 gradient(up,Op::TN,rows,dz,low.data);

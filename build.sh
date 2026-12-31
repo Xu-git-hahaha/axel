@@ -42,6 +42,6 @@ if [[ -z "${AR:-}" ]]; then
 fi
 "$AR" rcs build/libaxel.a "${objects[@]}"
 "$CXX" "${common[@]}" -O2 -Wall -Wextra tests/gram_layout.cpp -o build/gram_layout
-for program in tests/products tests/optimizer tests/training tests/streams tests/sequence tests/vision tests/generality examples/train examples/pretrain examples/resnet50; do
+for program in tests/products tests/optimizer tests/training tests/streams tests/sequence tests/vision tests/generality tests/infra examples/train examples/pretrain examples/resnet50; do
     "$CXX" "${common[@]}" -O3 -Wall -Wextra "$program.cpp" build/libaxel.a -lze_loader -o "build/${program##*/}"
 done

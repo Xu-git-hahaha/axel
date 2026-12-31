@@ -76,15 +76,24 @@ struct ResNet50 {
 struct Images {
     std::vector<BF16> pixels;
     std::vector<int32_t> labels;
-    Images(const char* path,int n):pixels(n*3072),labels(n) {
-        std::ifstream f(path,std::ios::binary);
+    size_t count=0;
+    Images(const char* path,size_t max_needed) {
+        std::ifstream f(path,std::ios::binary|std::ios::ate);
         if(!f)throw std::runtime_error("Cannot open CIFAR-10 binary batch");
+        auto bytes=f.tellg();
+        if(bytes<=0 || bytes%3073!=0)
+            throw std::runtime_error("Invalid CIFAR-10 binary file size");
+        size_t available=size_t(bytes/3073);
+        count=std::min(available,max_needed);
+        f.seekg(0,std::ios::beg);
+        pixels.resize(count*3072);
+        labels.resize(count);
         const float mean[]={.4914f,.4822f,.4465f},sd[]={.2470f,.2435f,.2616f};
         BF16 lut[3][256];
         for(int j=0;j<3;++j)for(int p=0;p<256;p++)
             lut[j][p]=round_bf((p/255.f-mean[j])/sd[j]);
         std::array<unsigned char,3073> row{};
-        for(int i=0;i<n;i++){
+        for(size_t i=0;i<count;i++){
             if(!f.read(reinterpret_cast<char*>(row.data()),row.size()) || row[0]>=10)
                 throw std::runtime_error("Truncated image or invalid CIFAR-10 label");
             labels[i]=row[0];
@@ -99,10 +108,9 @@ int main(int argc,char** argv) try {
         "usage: build/resnet50 adamw|sgd data_batch_1.bin [steps [batch [initial.f32]]]");
     std::string method=argv[1];
     int steps=argc>=4?std::stoi(argv[3]):32,batch=argc>=5?std::stoi(argv[4]):128;
-    if((method!="adamw" && method!="sgd") || steps<1 || batch<32 || batch>256 ||
-        batch%32 || steps>10000/batch)
-        throw std::invalid_argument("Expected 32..256 images per batch in multiples of 32 and at most 10000 images");
-    Images data(argv[2],steps*batch);
+    if((method!="adamw" && method!="sgd") || steps<1 || batch<1 || batch>1024)
+        throw std::invalid_argument("Expected steps >= 1 and 1..1024 images per batch");
+    Images data(argv[2],size_t(steps)*size_t(batch));
     std::ifstream file;
     if(argc==6) {
         file.open(argv[5],std::ios::binary);
@@ -127,12 +135,30 @@ int main(int argc,char** argv) try {
     int warmup=std::min(5,steps-1);
     std::cout<<"resnet50 "<<method<<" params "<<model.count<<" batch "<<batch
              <<" steps "<<steps<<" warmup "<<warmup<<" commands "<<tape.commands()<<std::endl;
+    std::vector<BF16> wrap_pixels;
+    std::vector<int32_t> wrap_labels;
     double sum=0;
     for(int i=0;i<steps;i++){
-        int offset=i*batch;
+        size_t offset=(size_t(i)*size_t(batch))%data.count;
+        const BF16* px_ptr=nullptr;
+        const int32_t* lb_ptr=nullptr;
+        if(offset+size_t(batch)<=data.count) {
+            px_ptr=data.pixels.data()+3072*offset;
+            lb_ptr=data.labels.data()+offset;
+        } else {
+            wrap_pixels.resize(size_t(batch)*3072);
+            wrap_labels.resize(size_t(batch));
+            for(int b=0;b<batch;++b) {
+                size_t idx=(offset+size_t(b))%data.count;
+                std::copy_n(data.pixels.data()+3072*idx,3072,wrap_pixels.data()+3072*size_t(b));
+                wrap_labels[b]=data.labels[idx];
+            }
+            px_ptr=wrap_pixels.data();
+            lb_ptr=wrap_labels.data();
+        }
         auto start=std::chrono::steady_clock::now();
-        tape.feed(x,data.pixels.data()+3072*offset);
-        device.transfer(label,data.labels.data()+offset,batch*4);
+        tape.feed(x,px_ptr);
+        device.transfer(label,lb_ptr,size_t(batch)*4);
         auto v=tape.step();
         double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
         if(i>=warmup)sum+=ms;

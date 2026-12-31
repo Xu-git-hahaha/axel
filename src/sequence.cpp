@@ -39,7 +39,7 @@ Tensor& Tape::gated_rms(Tensor& x,Tensor& gate,Parameter& scale,float eps) {
     return y;
 }
 
-Tensor& Tape::causal_conv(Tensor& x,Parameter& kernels,int sequence) {
+Tensor& Tape::causal_conv(Tensor& x,Parameter& kernels,int sequence,const int32_t* doc_ids) {
     check(x);
     int channels=x.cols,taps=kernels.size()/channels,n=x.size();
     if(sequence<=0 || x.rows%sequence || taps<1 || taps>32)
@@ -48,13 +48,14 @@ Tensor& Tape::causal_conv(Tensor& x,Parameter& kernels,int sequence) {
     auto& y=output(x.rows,x.cols,!options.eval_only);
     auto pre=saved_array<BF16>(n);
     Grid grid{divup(n,256)};
-    bool tiled=taps==4 && sequence%8==0;
+    bool tiled=!doc_ids && taps==4 && sequence%8==0;
     Grid conv{divup(channels,256),uint32_t(x.rows/4)};
     Grid back{divup(channels,512),uint32_t(x.rows/4)};
     if(tiled)ops.dispatch("causal_four",256,conv,x.data,kernels.master,pre,y.data,sequence,channels);
+    else if(doc_ids)ops.dispatch("causal_forward_docs",256,grid,x.data,kernels.master,doc_ids,pre,y.data,n,sequence,channels,taps);
     else ops.dispatch("causal_forward",256,grid,x.data,kernels.master,pre,y.data,n,sequence,channels,taps);
     if(!options.eval_only) {
-        vjp.emplace_back([this,&x,&kernels,&y,pre,n,sequence,channels,taps,grid,tiled,back]{
+        vjp.emplace_back([this,&x,&kernels,&y,pre,n,sequence,channels,taps,grid,tiled,back,doc_ids]{
             if(!written.count(y.grad))return;
             auto dy=graph.temporary<BF16>(3,n);
             if(tiled && x.requires_grad) {
@@ -66,12 +67,15 @@ Tensor& Tape::causal_conv(Tensor& x,Parameter& kernels,int sequence) {
                 else ops.dispatch("silu_scaled_grad",256,grid,pre,y.grad,dy,n,1.f);
                 if(x.requires_grad) {
                     auto dx=destination(x);
-                    ops.dispatch("causal_grad_x",256,grid,dy,kernels.master,dx,n,sequence,channels,taps);
+                    if(doc_ids)ops.dispatch("causal_grad_x_docs",256,grid,dy,kernels.master,doc_ids,dx,n,sequence,channels,taps);
+                    else ops.dispatch("causal_grad_x",256,grid,dy,kernels.master,dx,n,sequence,channels,taps);
                     receive(x,dx);
                 }
             }
             uint32_t add=!written.insert(kernels.grad).second;
-            if(taps==4)ops.dispatch("causal_filter4",256,{divup(channels,256)},x.data,dy,kernels.grad,x.rows,sequence,channels,add);
+            if(!doc_ids && taps==4)ops.dispatch("causal_filter4",256,{divup(channels,256)},x.data,dy,kernels.grad,x.rows,sequence,channels,add);
+            else if(doc_ids)ops.dispatch("causal_grad_filter_docs",128,{divup(channels,128),uint32_t(taps)},
+                         x.data,dy,doc_ids,kernels.grad,x.rows,sequence,channels,taps,add);
             else ops.dispatch("causal_grad_filter",128,{divup(channels,128),uint32_t(taps)},
                          x.data,dy,kernels.grad,x.rows,sequence,channels,taps,add);
         });
@@ -79,7 +83,7 @@ Tensor& Tape::causal_conv(Tensor& x,Parameter& kernels,int sequence) {
     return y;
 }
 Tensor& Tape::delta_rule(Tensor& qkv,Tensor& a,Tensor& b,Parameter& log_rate,Parameter& bias,
-                         int sequence,int head_width) {
+                         int sequence,int head_width,const int32_t* doc_ids) {
     check(qkv);check(a);check(b);
     int rows=qkv.rows,hv=a.cols;
     check_scale(log_rate,hv);check_scale(bias,hv);
@@ -95,8 +99,8 @@ Tensor& Tape::delta_rule(Tensor& qkv,Tensor& a,Tensor& b,Parameter& log_rate,Par
         device.load_file("delta",dir?std::string(dir)+"/delta.bin":"build/delta.bin");
     }
 
-    // Fast exact 64-chunk Xe2 nGEN path when aligned.
-    if(sequence%64==0 && (head_width==64 || head_width==128) && a.size()%64==0 && int64_t(rows)*hv<=(1<<20)) {
+    // Fast exact 64-chunk Xe2 nGEN path when directly aligned & single-document per row-sequence.
+    if(!doc_ids && sequence%64==0 && (head_width==64 || head_width==128) && a.size()%64==0 && int64_t(rows)*hv<=(1<<20)) {
         DeltaLayout dim{rows,sequence,heads,hv,head_width};
         dim.validate();
         auto block=std::make_shared<DeltaBlock>(device,dim,ckpt_mode_==CheckpointMode::None?qkv.data:nullptr);
@@ -127,27 +131,33 @@ Tensor& Tape::delta_rule(Tensor& qkv,Tensor& a,Tensor& b,Parameter& log_rate,Par
     }
 
     int batches=rows/sequence;
-    // Causal time-padding path for head_width in {64, 128} with arbitrary sequence % 64 != 0.
-    if((head_width==64 || head_width==128) && int64_t(batches)*((sequence+63)/64*64)*hv<=(1<<20)) {
-        int seq_pad=((sequence+63)/64)*64;
-        int rows_pad=batches*seq_pad;
-        DeltaLayout dim{rows_pad,seq_pad,heads,hv,head_width};
+    int seq_pad=((sequence+63)/64)*64;
+    int rows_pad=batches*seq_pad;
+    int d_pad=head_width<=64?64:128;
+    // Universal 2D (sequence + head_width) causal padding + sqrt(d_pad / d) rescaling into
+    // the 64-chunk Xe2 nGEN DeltaBlock for ANY sequence >= 1 and ANY 1 <= head_width <= 128!
+    if(!doc_ids && head_width<=128 && int64_t(rows_pad)*hv<=(1<<20)) {
+        DeltaLayout dim{rows_pad,seq_pad,heads,hv,d_pad};
         dim.validate();
-        auto qkv_pad=saved_array<BF16>(size_t(rows_pad)*qkv.cols);
+        int total_heads=2*heads+hv;
+        float out_scale=float(std::sqrt(double(d_pad)/double(head_width)));
+        auto qkv_pad=saved_array<BF16>(size_t(rows_pad)*total_heads*d_pad);
         auto beta_unpad=saved_array<BF16>(a.size());
         auto beta_pad=saved_array<BF16>(size_t(rows_pad)*hv);
         auto gate_unpad=graph.temporary<float>(7,a.size());
         auto gate_pad=graph.temporary<float>(63,size_t(rows_pad)*hv);
-        auto out_pad=graph.temporary<BF16>(64,size_t(rows_pad)*hv*head_width);
+        auto out_pad=graph.temporary<BF16>(64,size_t(rows_pad)*hv*d_pad);
         auto& y=output(rows,hv*head_width,!options.eval_only);
 
         graph.emit(device.kernel("delta","delta_gates_n",64),{divup(uint32_t(a.size()),64u)},
                    a.data,b.data,log_rate.master,bias.master,gate_unpad,beta_unpad,
                    uint32_t(hv),uint32_t(a.size()));
-        graph.emit(device.kernel("delta","delta_pad_bf16",256),
-                   {divup(uint32_t(rows_pad*qkv.cols),256u)},
-                   qkv.data,qkv_pad,uint32_t(rows_pad*qkv.cols),
-                   uint32_t(sequence),uint32_t(seq_pad),uint32_t(qkv.cols));
+        uint32_t qkv_pad_total=uint32_t(size_t(rows_pad)*total_heads*d_pad);
+        graph.emit(device.kernel("delta","delta_pad_heads_2d",256),
+                   {divup(qkv_pad_total,256u)},
+                   qkv.data,qkv_pad,qkv_pad_total,
+                   uint32_t(sequence),uint32_t(seq_pad),uint32_t(total_heads),
+                   uint32_t(head_width),uint32_t(d_pad),1.f);
         graph.emit(device.kernel("delta","delta_pad_bf16",256),
                    {divup(uint32_t(rows_pad*hv),256u)},
                    beta_unpad,beta_pad,uint32_t(rows_pad*hv),
@@ -159,32 +169,36 @@ Tensor& Tape::delta_rule(Tensor& qkv,Tensor& a,Tensor& b,Parameter& log_rate,Par
 
         auto block=std::make_shared<DeltaBlock>(device,dim,nullptr);
         block->forward(graph,qkv_pad,beta_pad,gate_pad,out_pad);
-        graph.emit(device.kernel("delta","delta_unpad_bf16",256),
+        graph.emit(device.kernel("delta","delta_unpad_heads_2d",256),
                    {divup(uint32_t(y.size()),256u)},
                    out_pad,y.data,uint32_t(y.size()),
-                   uint32_t(sequence),uint32_t(seq_pad),uint32_t(hv*head_width));
+                   uint32_t(sequence),uint32_t(seq_pad),uint32_t(hv),
+                   uint32_t(head_width),uint32_t(d_pad),out_scale);
 
         if(!options.eval_only) {
             vjp.emplace_back([=,&qkv,&a,&b,&log_rate,&bias,&y] {
                 if(!written.count(y.grad))return;
-                auto dy_pad=graph.temporary<BF16>(64,size_t(rows_pad)*hv*head_width);
-                auto dqkv_pad=graph.temporary<BF16>(65,size_t(rows_pad)*qkv.cols);
+                uint32_t dy_pad_total=uint32_t(size_t(rows_pad)*hv*d_pad);
+                auto dy_pad=graph.temporary<BF16>(64,dy_pad_total);
+                auto dqkv_pad=graph.temporary<BF16>(65,qkv_pad_total);
                 auto db_pad=graph.temporary<BF16>(66,size_t(rows_pad)*hv);
                 auto dg_pad=graph.temporary<float>(63,size_t(rows_pad)*hv);
-                graph.emit(device.kernel("delta","delta_pad_bf16",256),
-                           {divup(uint32_t(rows_pad*hv*head_width),256u)},
-                           y.grad,dy_pad,uint32_t(rows_pad*hv*head_width),
-                           uint32_t(sequence),uint32_t(seq_pad),uint32_t(hv*head_width));
+                graph.emit(device.kernel("delta","delta_pad_heads_2d",256),
+                           {divup(dy_pad_total,256u)},
+                           y.grad,dy_pad,dy_pad_total,
+                           uint32_t(sequence),uint32_t(seq_pad),uint32_t(hv),
+                           uint32_t(head_width),uint32_t(d_pad),out_scale);
                 block->backward(graph,beta_pad,dy_pad,dqkv_pad,db_pad,dg_pad);
 
                 auto dqkv=destination(qkv),ga=destination(a),gb=destination(b);
                 auto dg=graph.temporary<float>(7,a.size());
                 auto db=graph.temporary<BF16>(8,b.size());
                 auto terms=graph.temporary<float>(9,2ull*a.size());
-                graph.emit(device.kernel("delta","delta_unpad_bf16",256),
+                graph.emit(device.kernel("delta","delta_unpad_heads_2d",256),
                            {divup(uint32_t(qkv.size()),256u)},
                            dqkv_pad,dqkv,uint32_t(qkv.size()),
-                           uint32_t(sequence),uint32_t(seq_pad),uint32_t(qkv.cols));
+                           uint32_t(sequence),uint32_t(seq_pad),uint32_t(total_heads),
+                           uint32_t(head_width),uint32_t(d_pad),1.f);
                 graph.emit(device.kernel("delta","delta_unpad_bf16",256),
                            {divup(uint32_t(b.size()),256u)},
                            db_pad,db,uint32_t(b.size()),
@@ -206,19 +220,21 @@ Tensor& Tape::delta_rule(Tensor& qkv,Tensor& a,Tensor& b,Parameter& log_rate,Par
         return y;
     }
 
-    // General GPU causal gated delta-rule path for arbitrary head_width (1..256) & sequence >= 1.
+    // General GPU causal gated delta-rule path (handles doc_ids varlen packing or 128 < d <= 256).
     auto gate=saved_array<float>(a.size());
     auto beta=saved_array<BF16>(a.size());
     auto states=saved_array<float>(size_t(batches)*hv*(sequence+1)*head_width*head_width);
     auto& y=output(rows,hv*head_width,!options.eval_only);
+    const int32_t* doc_arg=doc_ids?doc_ids:reinterpret_cast<const int32_t*>(qkv.data);
+    uint32_t has_docs=doc_ids!=nullptr?1u:0u;
     graph.emit(device.kernel("delta","delta_gates_n",64),{divup(uint32_t(a.size()),64u)},
                a.data,b.data,log_rate.master,bias.master,gate,beta,
                uint32_t(hv),uint32_t(a.size()));
     bool fast_slm128=(head_width<=128);
     if(fast_slm128) {
         graph.emit(device.kernel("delta","delta_general_fwd128",128),{uint32_t(batches*hv)},
-                   qkv.data,beta,gate,y.data,states,
-                   uint32_t(batches),uint32_t(sequence),uint32_t(heads),uint32_t(hv),uint32_t(head_width));
+                   qkv.data,beta,gate,doc_arg,y.data,states,
+                   uint32_t(batches),uint32_t(sequence),uint32_t(heads),uint32_t(hv),uint32_t(head_width),has_docs);
     } else {
         graph.emit(device.kernel("delta","delta_general_fwd",16),{uint32_t(batches*hv)},
                    qkv.data,beta,gate,y.data,states,
@@ -236,8 +252,8 @@ Tensor& Tape::delta_rule(Tensor& qkv,Tensor& a,Tensor& b,Parameter& log_rate,Par
             auto dv_part=graph.temporary<float>(64,qkv.size());
             if(fast_slm128) {
                 graph.emit(device.kernel("delta","delta_general_bwd128",128),{uint32_t(batches*hv)},
-                           qkv.data,beta,gate,states,y.grad,dqk_vh,dv_part,db,dg,
-                           uint32_t(batches),uint32_t(sequence),uint32_t(heads),uint32_t(hv),uint32_t(head_width));
+                           qkv.data,beta,gate,doc_arg,states,y.grad,dqk_vh,dv_part,db,dg,
+                           uint32_t(batches),uint32_t(sequence),uint32_t(heads),uint32_t(hv),uint32_t(head_width),has_docs);
             } else {
                 auto dS_buf=graph.temporary<float>(65,size_t(batches)*hv*head_width*head_width);
                 graph.emit(device.kernel("delta","delta_general_bwd2",16),{uint32_t(batches*hv)},

@@ -90,7 +90,30 @@ void Ops::mm(Op op,int m,int k,int n,const BF16* a,const BF16* b,BF16* out,int b
         dispatch("short_batched",16,{divup(n,16),divup(m,8),uint32_t(batches)},a,b,out,m,k,n);
         return;
     }
-    if(op==Op::NN && batches==1 && k>=65536 && segmented(m,k,n,a,b,out))return;
+    if(op==Op::NN && batches==1 && k>=65536) {
+        if(segmented(m,k,n,a,b,out))return;
+        if(int64_t(m)*n<=(1LL<<26)) {
+            int parts=std::min(16,std::max(2,(k+32767)/32768));
+            int slab=((k+parts-1)/parts+31)&~31;
+            int actual_parts=(k+slab-1)/slab;
+            if(actual_parts>=2) {
+                auto accum=graph.temporary<float>(50,size_t(m)*n);
+                graph.clear(accum,size_t(m)*n*4);
+                auto tile=graph.temporary<BF16>(53,size_t(m)*n);
+                for(int p=0;p<actual_parts;++p) {
+                    int k0=p*slab, kl=std::min(slab,k-k0);
+                    auto sub_a=graph.temporary<BF16>(64,size_t(m)*kl);
+                    dispatch("slice_2d",256,{divup(uint32_t(size_t(m)*kl),256u)},
+                             a,sub_a,uint32_t(size_t(m)*kl),uint32_t(k),
+                             0u,uint32_t(m),uint32_t(k0),uint32_t(kl),0u,0u);
+                    mm(Op::NN,m,kl,n,sub_a,b+size_t(k0)*n,tile,1);
+                    dispatch("accum_bf_to_f32",256,{divup(uint32_t(size_t(m)*n),256u)},
+                             tile,accum,out,uint32_t(size_t(m)*n),uint32_t(p+1==actual_parts));
+                }
+                return;
+            }
+        }
+    }
     if(op==Op::NN && batches==1 && k<=16 && m%8==0 && n%16==0) {
         dispatch("thin_nn",16,{uint32_t(n/16),uint32_t(m/8)},a,b,out,k,n);
         return;
@@ -207,6 +230,7 @@ void Ops::gram(const BF16* x,BF16* g,BF16* polynomial,int r,int c,int count) {
 Optimizer::Optimizer(Device& dev,Options options):d(dev),opts(options) {
     if(!opts.eval_only)opts.schedule(1);
     norm=alloc_owned<float>(1);
+    d.zero(norm,sizeof(float));
     coef=alloc_owned<float>(10);
 }
 Optimizer::~Optimizer() {
@@ -384,11 +408,78 @@ void Parameter::read_matrix(Device& d,size_t start,size_t count,float* values,BF
         second[j]=BF16(v&0x7fff);
     }
 }
+void Parameter::read_floats(Device& d,float* dst) const {
+    if(!dst)throw std::invalid_argument("Null destination for Parameter::read_floats");
+    d.sync();
+    size_t n=numel();
+    if(vector() || master) {
+        d.transfer(dst,master,n*sizeof(float));
+        return;
+    }
+    if(tags) {
+        std::vector<BF16> m_tmp(n),v_tmp(variance?n:1);
+        read_matrix(d,0,n,dst,m_tmp.data(),variance?v_tmp.data():nullptr);
+        return;
+    }
+    std::vector<BF16> w_tmp(n);
+    d.transfer(w_tmp.data(),weight,n*sizeof(BF16));
+    for(size_t i=0;i<n;++i)dst[i]=widen(w_tmp[i]);
+}
+void Parameter::write_floats(Device& d,const float* src) {
+    if(!src)throw std::invalid_argument("Null source for Parameter::write_floats");
+    d.sync();
+    size_t n=numel();
+    if(vector()) {
+        d.transfer(master,src,n*sizeof(float));
+        return;
+    }
+    if(!tags) {
+        if(master)d.transfer(master,src,n*sizeof(float));
+        if(weight) {
+            std::vector<BF16> tmp(std::min<size_t>(n,1<<20));
+            for(size_t pos=0;pos<n;pos+=tmp.size()) {
+                size_t len=std::min(tmp.size(),n-pos);
+                std::transform(src+pos,src+pos+len,tmp.begin(),round_bf);
+                d.transfer(weight+pos,tmp.data(),len*sizeof(BF16));
+            }
+        }
+        return;
+    }
+    // Compact lossless encoding: reset moments/variance planes and re-pack exact FP32 words.
+    d.zero(moment,n*sizeof(BF16));
+    if(variance)d.zero(variance,n*sizeof(BF16));
+    if(radix()) {
+        size_t blocks=n/radix_tile;
+        std::vector<uint32_t> fill(blocks,(4<<17)|(320<<8));
+        d.transfer(tags,fill.data(),blocks*sizeof(uint32_t));
+    } else {
+        d.zero(tags,(n/128)*sizeof(int32_t));
+    }
+    std::vector<BF16> tmp(std::min<size_t>(n,1<<20)),lo(tmp.size()),carry(tmp.size());
+    for(size_t pos=0;pos<n;pos+=tmp.size()) {
+        size_t len=std::min(tmp.size(),n-pos);
+        std::transform(src+pos,src+pos+len,tmp.begin(),round_bf);
+        d.transfer(weight+pos,tmp.data(),len*sizeof(BF16));
+        for(size_t i=0;i<len;++i) {
+            uint32_t bits;
+            std::memcpy(&bits,src+pos+i,4);
+            lo[i]=BF16(bits);
+            carry[i]=BF16((((bits>>16)^tmp[i])&1)<<(radix()?14:15));
+        }
+        d.transfer(low+pos,lo.data(),len*sizeof(BF16));
+        d.transfer(static_cast<BF16*>(moment)+pos,carry.data(),len*sizeof(BF16));
+    }
+}
 void Optimizer::plan_norm() {
+    targets.clear();
+    if(params.empty())return;
     size_t total=0;
     for(auto& p:params)total+=divup(p.size(),2048);
     if(total>UINT32_MAX || !total)throw std::invalid_argument("Invalid norm workspace");
-    partial=alloc_owned<float>(total);
+    if(total>partial_capacity_) {
+        partial=alloc_owned<float>(total);
+        partial_capacity_=total;
+    }
     size_t pos=0;
     for(auto& p:params) {
         if(!p.vector())targets.emplace(p.grad,partial+pos);
@@ -424,7 +515,8 @@ void Optimizer::repair_norm(Graph& graph,BF16* grad,float* norm,const int32_t* i
     graph.staged.insert(grad);
 }
 void Optimizer::record(Graph& graph) {
-    if(&graph.device()!=&d || params.empty() || recorded)throw std::logic_error("Invalid optimizer recording");
+    if(&graph.device()!=&d)throw std::logic_error("Invalid optimizer recording");
+    if(params.empty()){recorded=true;return;}
     Ops ops(graph);
     size_t blocks=0;
     int max_n=0,max_square=0,max_batch=0;
@@ -499,6 +591,7 @@ void Optimizer::record(Graph& graph) {
         }
         ops.dispatch("update_fp32",256,{uint32_t(blocks)},upload(plan),norm,coef,
                      float(opts.decay),opts.momentum);
+        recorded=true;
         return;
     }
     // One cache line describes 32 consecutive tiles. Every group can

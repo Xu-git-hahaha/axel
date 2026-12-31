@@ -60,7 +60,10 @@ struct Parameter {
     static constexpr size_t radix_tile=512;
     bool radix() const {return tags && size()%radix_tile==0;}
     void read_matrix(Device&,size_t start,size_t count,float* values,BF16* first,BF16* second) const;
+    void read_floats(Device&,float* dst) const;
+    void write_floats(Device&,const float* src);
     int size() const {return rows*cols;}
+    size_t numel() const {return size_t(rows)*size_t(cols);}
     bool vector() const {return kind==Kind::Vector;}
     bool fp32_state=false;
     bool muon() const {return !variance && !fp32_state;}
@@ -93,6 +96,8 @@ class Optimizer {
     bool recorded=false;
     friend class Tape;
     float* partial=nullptr;
+    size_t partial_capacity_=0;
+    int step_count_=0;
     std::map<const void*,float*> targets;
     void plan_norm();
     void stage_norm(Graph&,BF16*,int,float* squares=nullptr);
@@ -116,6 +121,11 @@ public:
     Parameter& add(Kind kind,int rows,int cols,const float* src);
     void record(Graph& graph);
     void prepare(int step,double lr_override=-1.0);
-    const auto& parameters() const {return params;}
+    Device& device() {return d;}
+    const Options& options() const {return opts;}
+    int step_count() const noexcept {return step_count_;}
+    int next_step() noexcept {return ++step_count_;}
+    std::deque<Parameter>& parameters() {return params;}
+    const std::deque<Parameter>& parameters() const {return params;}
 };
 } // namespace axel
