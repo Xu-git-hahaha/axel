@@ -1,4 +1,4 @@
-![Axel](docs/axel.svg)
+<p><img src="docs/axel.svg" alt="Axel" width="320" height="100"></p>
 
 # Axel
 
