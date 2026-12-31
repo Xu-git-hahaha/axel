@@ -432,8 +432,194 @@ SIMD kernel void delta_unpad_f32(global const float *src, global float *dst,
     dst[i] = src[((size_t)b * seq_pad + t) * cols + c];
 }
 
-// Generalized GPU causal gated delta-rule forward & backward for arbitrary head_width (1..256)
-// and arbitrary sequence length (sequence >= 1). One SIMD16 subgroup per (batch_seq, v_head).
+// High-occupancy SLM-resident causal gated delta-rule forward & backward for 1 <= d <= 128
+// (8 subgroups / 128 threads per workgroup, state S / adjoint dS kept in bank-conflict-free SLM).
+SIMD __attribute__((reqd_work_group_size(128,1,1)))
+kernel void delta_general_fwd128(
+    global const bf *qkv, global const bf *beta, global const float *gate,
+    global bf *out, global float *states,
+    uint batches, uint seq, uint heads, uint hv, uint d) {
+    local float l_S[128 * 129];
+    local float l_q[128], l_k[128], l_red1[8], l_red2[8];
+    uint b_vh = get_group_id(0), lid = get_local_id(0), sg = get_sub_group_id(), lane = LANE;
+    if (b_vh >= batches * hv) return;
+    uint b = b_vh / hv, vh = b_vh % hv, rep = hv / heads, kh = vh / rep;
+    uint qkv_cols = (2 * heads + hv) * d;
+    float scale = rsqrt((float)d);
+    global float *S = states + (size_t)b_vh * (seq + 1) * d * d;
+    for (uint idx = lid; idx < 128 * 129; idx += 128) l_S[idx] = 0.f;
+    if (lid < d) {
+        for (uint i = 0; i < d; ++i) S[i * d + lid] = 0.f;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (uint t = 0; t < seq; ++t) {
+        uint row = b * seq + t;
+        global const bf *row_qkv = qkv + (size_t)row * qkv_cols;
+        global const bf *q_raw = row_qkv + kh * d;
+        global const bf *k_raw = row_qkv + (heads + kh) * d;
+        global const bf *v_raw = row_qkv + (2 * heads + vh) * d;
+
+        float qi = lid < d ? wide(q_raw[lid]) : 0.f;
+        float ki = lid < d ? wide(k_raw[lid]) : 0.f;
+        float qs = sub_group_reduce_add(qi * qi);
+        float ks = sub_group_reduce_add(ki * ki);
+        if (lane == 0) { l_red1[sg] = qs; l_red2[sg] = ks; }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float q_tot = lane < 8 ? l_red1[lane] : 0.f;
+        float k_tot = lane < 8 ? l_red2[lane] : 0.f;
+        float rq = rsqrt(sub_group_reduce_add(q_tot) + 1.e-6f);
+        float rk = rsqrt(sub_group_reduce_add(k_tot) + 1.e-6f);
+        if (lid < d) {
+            l_q[lid] = wide(pack(qi * rq));
+            l_k[lid] = wide(pack(ki * rk));
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (lid < d) {
+            uint j = lid;
+            float alpha = exp(gate[row * hv + vh]);
+            float bt = wide(beta[row * hv + vh]);
+            global float *S_curr = S + (size_t)(t + 1) * d * d;
+            float sk = 0.f;
+            for (uint i = 0; i < d; ++i)
+                sk = fma(alpha * l_S[i * 129 + j], l_k[i], sk);
+            float uj = bt * (wide(v_raw[j]) - sk);
+            float o_j = 0.f;
+            for (uint i = 0; i < d; ++i) {
+                float s_ij = fma(l_k[i], uj, alpha * l_S[i * 129 + j]);
+                l_S[i * 129 + j] = s_ij;
+                S_curr[i * d + j] = s_ij;
+                o_j = fma(s_ij, l_q[i], o_j);
+            }
+            out[((size_t)row * hv + vh) * d + j] = pack(o_j * scale);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
+
+SIMD __attribute__((reqd_work_group_size(128,1,1)))
+kernel void delta_general_bwd128(
+    global const bf *qkv, global const bf *beta, global const float *gate,
+    global const float *states, global const bf *dy,
+    global float *dqk_vh, global float *dv_part, global bf *dbeta, global float *dgate,
+    uint batches, uint seq, uint heads, uint hv, uint d) {
+    local float l_dS[128 * 129];
+    local float l_q[128], l_k[128], l_u[128], l_du[128], l_dy[128], l_dq[128], l_dk[128];
+    local float l_red1[8], l_red2[8];
+    uint b_vh = get_group_id(0), lid = get_local_id(0), sg = get_sub_group_id(), lane = LANE;
+    if (b_vh >= batches * hv) return;
+    uint b = b_vh / hv, vh = b_vh % hv, rep = hv / heads, kh = vh / rep;
+    uint qkv_cols = (2 * heads + hv) * d;
+    float scale = rsqrt((float)d);
+    global const float *S = states + (size_t)b_vh * (seq + 1) * d * d;
+    for (uint idx = lid; idx < 128 * 129; idx += 128) l_dS[idx] = 0.f;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (int t = (int)seq - 1; t >= 0; --t) {
+        uint row = b * seq + (uint)t;
+        global const bf *row_qkv = qkv + (size_t)row * qkv_cols;
+        global const bf *q_raw = row_qkv + kh * d;
+        global const bf *k_raw = row_qkv + (heads + kh) * d;
+        global const bf *v_raw = row_qkv + (2 * heads + vh) * d;
+        global const bf *dy_v = dy + ((size_t)row * hv + vh) * d;
+
+        float qi = lid < d ? wide(q_raw[lid]) : 0.f;
+        float ki = lid < d ? wide(k_raw[lid]) : 0.f;
+        float qs = sub_group_reduce_add(qi * qi);
+        float ks = sub_group_reduce_add(ki * ki);
+        if (lane == 0) { l_red1[sg] = qs; l_red2[sg] = ks; }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float rq = rsqrt(sub_group_reduce_add(lane < 8 ? l_red1[lane] : 0.f) + 1.e-6f);
+        float rk = rsqrt(sub_group_reduce_add(lane < 8 ? l_red2[lane] : 0.f) + 1.e-6f);
+        if (lid < d) {
+            l_q[lid] = wide(pack(qi * rq));
+            l_k[lid] = wide(pack(ki * rk));
+            l_dy[lid] = wide(dy_v[lid]);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        float alpha = exp(gate[row * hv + vh]);
+        float bt = wide(beta[row * hv + vh]);
+        global const float *S_prev = S + (size_t)t * d * d;
+        global const float *S_curr = S + (size_t)(t + 1) * d * d;
+
+        if (lid < d) {
+            uint i = lid;
+            float dq_i = 0.f;
+            for (uint j = 0; j < d; ++j) dq_i = fma(S_curr[i * d + j], l_dy[j], dq_i);
+            l_dq[i] = dq_i * scale;
+        }
+
+        float db_part = 0.f;
+        if (lid < d) {
+            uint j = lid;
+            float du_j = 0.f, sk = 0.f, dy_s = l_dy[j] * scale;
+            for (uint i = 0; i < d; ++i) {
+                float ds_ij = fma(l_q[i], dy_s, l_dS[i * 129 + j]);
+                l_dS[i * 129 + j] = ds_ij;
+                du_j = fma(ds_ij, l_k[i], du_j);
+                sk = fma(alpha * S_prev[i * d + j], l_k[i], sk);
+            }
+            float delta_j = wide(v_raw[j]) - sk;
+            l_u[j] = bt * delta_j;
+            l_du[j] = du_j;
+            db_part = du_j * delta_j;
+            dv_part[(size_t)row * qkv_cols + (2 * heads + vh) * d + j] = bt * du_j;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (lid < d) {
+            uint i = lid;
+            float dk_i = 0.f;
+            for (uint j = 0; j < d; ++j) {
+                float dw_j = -bt * l_du[j];
+                float s_bar = alpha * S_prev[i * d + j];
+                dk_i = fma(l_dS[i * 129 + j], l_u[j], fma(s_bar, dw_j, dk_i));
+            }
+            l_dk[i] = dk_i;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        float dg_part = 0.f;
+        if (lid < d) {
+            uint j = lid;
+            float dw_j = -bt * l_du[j];
+            for (uint i = 0; i < d; ++i) {
+                float s_bar = alpha * S_prev[i * d + j];
+                float ds_bar = fma(l_k[i], dw_j, l_dS[i * 129 + j]);
+                dg_part = fma(ds_bar, s_bar, dg_part);
+                l_dS[i * 129 + j] = alpha * ds_bar;
+            }
+        }
+        float dbs = sub_group_reduce_add(db_part);
+        float dgs = sub_group_reduce_add(dg_part);
+        if (lane == 0) { l_red1[sg] = dbs; l_red2[sg] = dgs; }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float db_tot = sub_group_reduce_add(lane < 8 ? l_red1[lane] : 0.f);
+        float dg_tot = sub_group_reduce_add(lane < 8 ? l_red2[lane] : 0.f);
+        if (lid == 0) {
+            dbeta[row * hv + vh] = pack(db_tot);
+            dgate[row * hv + vh] = dg_tot;
+        }
+
+        float qd = lid < d ? (l_dq[lid] * l_q[lid]) : 0.f;
+        float kd = lid < d ? (l_dk[lid] * l_k[lid]) : 0.f;
+        float qds = sub_group_reduce_add(qd);
+        float kds = sub_group_reduce_add(kd);
+        if (lane == 0) { l_red1[sg] = qds; l_red2[sg] = kds; }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float q_dot = sub_group_reduce_add(lane < 8 ? l_red1[lane] : 0.f);
+        float k_dot = sub_group_reduce_add(lane < 8 ? l_red2[lane] : 0.f);
+        if (lid < d) {
+            dqk_vh[((size_t)row * hv + vh) * (2 * d) + lid] = rq * (l_dq[lid] - q_dot * l_q[lid]);
+            dqk_vh[((size_t)row * hv + vh) * (2 * d) + d + lid] = rk * (l_dk[lid] - k_dot * l_k[lid]);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
+
+// Fallback causal gated delta-rule forward & backward for 128 < head_width <= 256.
 SIMD __attribute__((reqd_work_group_size(16,1,1)))
 kernel void delta_general_fwd(
     global const bf *qkv, global const bf *beta, global const float *gate,

@@ -88,7 +88,7 @@ Tensor& Tape::flash_attention(Tensor& q,Tensor& k,Tensor& v,int t,int d,bool cau
     if(t<1 || d<1 || q.cols%d || q.rows%t || k.rows!=q.rows || v.rows!=q.rows ||
        v.cols!=k.cols || k.cols%d || q.cols%k.cols)
         throw std::invalid_argument("Invalid flash attention geometry");
-    int h=q.cols/d,kv=k.cols/d,batch=q.rows/t,bh=batch*h;
+    int h=q.cols/d,kv=k.cols/d,rep=h/kv,batch=q.rows/t,bh=batch*h;
     float scale=float(1./std::sqrt(double(d)));
     bool need_grad=!options.eval_only && (q.requires_grad||k.requires_grad||v.requires_grad);
     auto& y=output(q.rows,q.cols,need_grad);
@@ -96,10 +96,10 @@ Tensor& Tape::flash_attention(Tensor& q,Tensor& k,Tensor& v,int t,int d,bool cau
     const uint8_t* mask_arg=mask?mask:reinterpret_cast<const uint8_t*>(q.data);
     uint32_t has_mask=mask!=nullptr?1u:0u;
     uint32_t is_causal=causal?1u:0u;
-    bool fast128=(d%16==0 && d<=128);
-    bool fast256=(d%16==0 && d>128 && d<=256);
-    if(fast128 || fast256) {
-        const char* fname=fast128?"flash_attn_fwd128":"flash_attn_fwd256";
+    bool fast_xmx=(d<=256);
+    const char* suffix=d<=64?"64":(d<=128?"128":"256");
+    if(fast_xmx) {
+        std::string fname=std::string("flash_attn_fwd")+suffix;
         graph.emit(device.kernel("attention",fname,64),{divup(uint32_t(t),32u),uint32_t(bh)},
                    q.data,k.data,v.data,mask_arg,y.data,lse,
                    uint32_t(t),uint32_t(d),uint32_t(h),uint32_t(kv),scale,is_causal,has_mask);
@@ -117,8 +117,8 @@ Tensor& Tape::flash_attention(Tensor& q,Tensor& k,Tensor& v,int t,int d,bool cau
                        y.data,y.grad,dsum,uint32_t(q.rows),uint32_t(t),uint32_t(h),uint32_t(d));
             if(q.requires_grad) {
                 auto dq=destination(q);
-                if(fast128 || fast256) {
-                    const char* qname=fast128?"flash_attn_bwd_dq128":"flash_attn_bwd_dq256";
+                if(fast_xmx) {
+                    std::string qname=std::string("flash_attn_bwd_dq")+suffix;
                     graph.emit(device.kernel("attention",qname,64),{divup(uint32_t(t),32u),uint32_t(bh)},
                                q.data,k.data,v.data,y.grad,mask_arg,lse,dsum,dq,
                                uint32_t(t),uint32_t(d),uint32_t(h),uint32_t(kv),scale,is_causal,has_mask);
@@ -134,12 +134,35 @@ Tensor& Tape::flash_attention(Tensor& q,Tensor& k,Tensor& v,int t,int d,bool cau
                 auto dk=k.requires_grad?destination(k):y.grad;
                 auto dv=v.requires_grad?destination(v):y.grad;
                 uint32_t wk=k.requires_grad?1u:0u, wv=v.requires_grad?1u:0u;
-                if(fast128 || fast256) {
-                    const char* kvname=fast128?"flash_attn_bwd_dkv128":"flash_attn_bwd_dkv256";
-                    graph.emit(device.kernel("attention",kvname,64),
-                               {divup(uint32_t(t),32u),uint32_t(batch*kv)},
-                               q.data,k.data,v.data,y.grad,mask_arg,lse,dsum,dk,dv,
-                               uint32_t(t),uint32_t(d),uint32_t(h),uint32_t(kv),scale,is_causal,has_mask,wk,wv);
+                if(fast_xmx) {
+                    std::string kvname=std::string("flash_attn_bwd_dkv")+suffix;
+                    size_t kv_elems=size_t(k.size());
+                    bool par_gqa=(rep>1 && size_t(rep)*kv_elems<=(16ULL<<20));
+                    if(par_gqa) {
+                        float* dk_part=wk?graph.temporary<float>(56,size_t(rep)*kv_elems):dsum;
+                        float* dv_part=wv?graph.temporary<float>(57,size_t(rep)*kv_elems):dsum;
+                        graph.emit(device.kernel("attention",kvname,64),
+                                   {divup(uint32_t(t),32u),uint32_t(bh)},
+                                   q.data,k.data,v.data,y.grad,mask_arg,lse,dsum,dk_part,dv_part,
+                                   uint32_t(t),uint32_t(d),uint32_t(h),uint32_t(kv),scale,is_causal,has_mask,
+                                   wk,wv,1u,uint32_t(kv_elems));
+                        auto reduce_gqa=[&](const float* src,BF16* dst) {
+                            if(kv_elems%4==0 && uintptr_t(dst)%8==0)
+                                ops.dispatch("dense_planes",128,{divup(uint32_t(kv_elems),512u)},
+                                             src,dst,int(kv_elems/4),rep);
+                            else
+                                ops.dispatch("finish_planes",256,{divup(uint32_t(kv_elems),256u)},
+                                             src,dst,int(kv_elems),1,1,rep);
+                        };
+                        if(wk)reduce_gqa(dk_part,dk);
+                        if(wv)reduce_gqa(dv_part,dv);
+                    } else {
+                        graph.emit(device.kernel("attention",kvname,64),
+                                   {divup(uint32_t(t),32u),uint32_t(batch*kv)},
+                                   q.data,k.data,v.data,y.grad,mask_arg,lse,dsum,dk,dv,
+                                   uint32_t(t),uint32_t(d),uint32_t(h),uint32_t(kv),scale,is_causal,has_mask,
+                                   wk,wv,0u,uint32_t(kv_elems));
+                    }
                 } else {
                     graph.emit(device.kernel("attention","flash_attn_bwd_dkv_general",16),
                                {uint32_t(t),uint32_t(batch*kv)},

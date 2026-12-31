@@ -214,9 +214,16 @@ Tensor& Tape::delta_rule(Tensor& qkv,Tensor& a,Tensor& b,Parameter& log_rate,Par
     graph.emit(device.kernel("delta","delta_gates_n",64),{divup(uint32_t(a.size()),64u)},
                a.data,b.data,log_rate.master,bias.master,gate,beta,
                uint32_t(hv),uint32_t(a.size()));
-    graph.emit(device.kernel("delta","delta_general_fwd",16),{uint32_t(batches*hv)},
-               qkv.data,beta,gate,y.data,states,
-               uint32_t(batches),uint32_t(sequence),uint32_t(heads),uint32_t(hv),uint32_t(head_width));
+    bool fast_slm128=(head_width<=128);
+    if(fast_slm128) {
+        graph.emit(device.kernel("delta","delta_general_fwd128",128),{uint32_t(batches*hv)},
+                   qkv.data,beta,gate,y.data,states,
+                   uint32_t(batches),uint32_t(sequence),uint32_t(heads),uint32_t(hv),uint32_t(head_width));
+    } else {
+        graph.emit(device.kernel("delta","delta_general_fwd",16),{uint32_t(batches*hv)},
+                   qkv.data,beta,gate,y.data,states,
+                   uint32_t(batches),uint32_t(sequence),uint32_t(heads),uint32_t(hv),uint32_t(head_width));
+    }
     if(!options.eval_only) {
         vjp.emplace_back([=,&qkv,&a,&b,&log_rate,&bias,&y] {
             if(!written.count(y.grad))return;
@@ -227,15 +234,16 @@ Tensor& Tape::delta_rule(Tensor& qkv,Tensor& a,Tensor& b,Parameter& log_rate,Par
             size_t dqk_elems=size_t(rows)*hv*2*head_width;
             auto dqk_vh=graph.temporary<float>(63,dqk_elems);
             auto dv_part=graph.temporary<float>(64,qkv.size());
-            auto dS_buf=graph.temporary<float>(65,size_t(batches)*hv*head_width*head_width);
-            // delta_general_bwd writes dv into dv_part (using qkv layout) and per-vh dq/dk into dqk_vh.
-            // Wait: pass two separate pointers or reuse! Let's check delta_general_bwd signature:
-            // Wait — in delta_general_bwd we wrote dv to dqkv_f32[row*qkv_cols + (2*heads+vh)*d + j]
-            // AND dqk to dqkv_f32[(row*hv+vh)*2*d + ...] — THOSE TWO INDEX RANGES OVERLAP!
-            // Let's pass separate dqk_vh and dv_part to delta_general_bwd!
-            graph.emit(device.kernel("delta","delta_general_bwd2",16),{uint32_t(batches*hv)},
-                       qkv.data,beta,gate,states,y.grad,dqk_vh,dv_part,db,dg,dS_buf,
-                       uint32_t(batches),uint32_t(sequence),uint32_t(heads),uint32_t(hv),uint32_t(head_width));
+            if(fast_slm128) {
+                graph.emit(device.kernel("delta","delta_general_bwd128",128),{uint32_t(batches*hv)},
+                           qkv.data,beta,gate,states,y.grad,dqk_vh,dv_part,db,dg,
+                           uint32_t(batches),uint32_t(sequence),uint32_t(heads),uint32_t(hv),uint32_t(head_width));
+            } else {
+                auto dS_buf=graph.temporary<float>(65,size_t(batches)*hv*head_width*head_width);
+                graph.emit(device.kernel("delta","delta_general_bwd2",16),{uint32_t(batches*hv)},
+                           qkv.data,beta,gate,states,y.grad,dqk_vh,dv_part,db,dg,dS_buf,
+                           uint32_t(batches),uint32_t(sequence),uint32_t(heads),uint32_t(hv),uint32_t(head_width));
+            }
             graph.emit(device.kernel("delta","delta_pack_general_dqkv",256),
                        {divup(uint32_t(qkv.size()),256u)},
                        dqk_vh,dv_part,dqkv,uint32_t(rows),uint32_t(heads),uint32_t(hv),uint32_t(head_width));

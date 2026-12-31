@@ -150,7 +150,7 @@ Product xmx(Device& dev,Op op,int m,int k,int n,int batches,bool autotune) {
     if(std::min({m,k,n,batches})<1 || std::max({m,k,n})>(1<<20) ||
        std::max({int64_t(m)*k,int64_t(n)*k,int64_t(n)*m})>INT32_MAX/batches)
         throw std::invalid_argument("Unsupported XMX layout");
-    if(std::min({m,n,k})<32 || m%32 || n%32 || k%32 || (tn && batches!=1)) {
+    if(std::min({m,n,k})<32 || m%32 || n%32 || k%32 || ((tn || std::max({m,k,n})>=32768) && batches!=1)) {
         if(!dev.loaded("core")) {
             const char* dir=std::getenv("AXEL_MODULE_DIR");
             std::string path=dir?std::string(dir)+"/core.bin":"build/core.bin";

@@ -98,7 +98,7 @@ void Ops::mm(Op op,int m,int k,int n,const BF16* a,const BF16* b,BF16* out,int b
     if(k>=640 && split(op,m,k,n,a,b,out,0,nullptr,nullptr,batches))return;
     if(m%32==0 && n%32==0 && k%32==0 &&
        std::max({m,k,n})<=(1<<20) && !((uintptr_t(a)|uintptr_t(b)|uintptr_t(out))&63)) {
-        if(op==Op::TN && batches>1) {
+        if((op==Op::TN || std::max({m,k,n})>=32768) && batches>1) {
             auto product=xmx(graph.device(),op,m,k,n,1,autotune);
             for(int j=0;j<batches;++j)product.append(graph,a+size_t(j)*m*k,b+size_t(j)*k*n,out+size_t(j)*m*n);
         } else {
@@ -134,7 +134,7 @@ void Ops::mm(Op op,int m,int k,int n,const BF16* a,const BF16* b,BF16* out,int b
         }
         bool need_c=(m!=mp || n!=np || (uintptr_t(out)&63));
         BF16* cp=need_c?graph.temporary<BF16>(62,size_t(batches)*mp*np):out;
-        if(op==Op::TN && batches>1) {
+        if((op==Op::TN || std::max({mp,kp,np})>=32768) && batches>1) {
             auto product=xmx(graph.device(),op,mp,kp,np,1,autotune);
             for(int j=0;j<batches;++j)
                 product.append(graph,ap+size_t(j)*mp*kp,bp+size_t(j)*kp*np,cp+size_t(j)*mp*np);
