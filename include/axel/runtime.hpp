@@ -25,21 +25,45 @@ class Device {
     ze_command_queue_handle_t queue{};
     ze_command_list_handle_t copy{};
     uint32_t ordinal{};
-    std::vector<void*> allocations;
+    struct Allocation {
+        size_t bytes;
+        bool packed;
+        bool host;
+    };
+    std::map<void*,Allocation> allocations;
+    std::multimap<size_t,void*> device_cache[2];
+    std::multimap<size_t,void*> host_cache;
+    size_t active_bytes_=0;
+    size_t cached_bytes_=0;
     std::map<std::string,ze_module_handle_t> modules;
     std::map<std::string,Kernel> kernels;
     ze_device_properties_t properties{};
+    void init_device(int index);
     friend class Graph;
     void release() noexcept;
 public:
+    std::map<std::array<int,5>,std::array<int,15>> xmx_cache;
     Device();
+    explicit Device(int index);
     Device(const Device&)=delete;
     Device& operator=(const Device&)=delete;
     ~Device() { release(); }
     const char* name() const {return properties.name;}
     uint32_t id() const {return properties.deviceId;}
+    uint32_t xe_cores() const noexcept {
+        uint32_t cores=properties.numSlices*properties.numSubslicesPerSlice;
+        return cores?cores:32u;
+    }
+    uint32_t eu_count() const noexcept {
+        uint32_t eus=xe_cores()*properties.numEUsPerSubslice;
+        return eus?eus:256u;
+    }
     void* alloc(size_t bytes,bool packed=false);
     void* alloc_host(size_t bytes);
+    void free(void* ptr) noexcept;
+    void trim_cache() noexcept;
+    size_t allocated_bytes() const noexcept {return active_bytes_;}
+    size_t cached_bytes() const noexcept {return cached_bytes_;}
     template<class T> T* host(size_t n) {
         if(!n || n>std::numeric_limits<size_t>::max()/sizeof(T))
             throw std::invalid_argument("Invalid host buffer length");
@@ -69,6 +93,8 @@ class Graph {
     uint64_t *timestamps=nullptr;
     std::vector<std::string> labels;
     std::map<unsigned,std::pair<void*,size_t>> scratch;
+    std::vector<void*> retired_scratch;
+    std::vector<void*> adopted;
     // A staged reduction remains valid until its input is used again.
     // Conservative invalidation includes read-only arguments.
     friend class Optimizer;
@@ -117,13 +143,20 @@ public:
     Graph(const Graph&)=delete;
     Graph& operator=(const Graph&)=delete;
     Device& device() {return dev;}
+    void adopt(void* ptr) {if(ptr)adopted.push_back(ptr);}
     // Short-lived workspaces only. All consumers of a slot must precede its
     // next use on this ordered command list. Never save it for backward.
     template<class T> T* temporary(unsigned slot,size_t count) {
         if(!count || count>std::numeric_limits<size_t>::max()/sizeof(T))
             throw std::invalid_argument("Invalid temporary buffer length");
         auto& p=scratch[slot];
-        if(p.second<count*sizeof(T))p={dev.array<T>(count),count*sizeof(T)};
+        if(p.second<count*sizeof(T)) {
+            // Do not free old slot buffer during recording if earlier commands in
+            // this command list already bound its address! Keep old buffer alive
+            // until ~Graph() and track replaced buffers for release at ~Graph().
+            if(p.first)retired_scratch.push_back(p.first);
+            p={dev.array<T>(count),count*sizeof(T)};
+        }
         return static_cast<T*>(p.first);
     }
     template<class... T> void emit(Kernel k,Grid grid,const T&... args) {
@@ -152,9 +185,12 @@ enum class Op {NN,NT,TN};
 struct Product {
     Kernel kernel;
     Grid grid;
+    int m=0,k=0,n=0,op=0;
+    bool tail=false;
     void append(Graph& g,const void* a,const void* b,void* c) const {
-        g.emit(kernel,grid,a,b,c);
+        if(tail)g.emit(kernel,grid,a,b,c,uint32_t(m),uint32_t(k),uint32_t(n),uint32_t(op));
+        else g.emit(kernel,grid,a,b,c);
     }
 };
-Product xmx(Device&,Op,int m,int k,int n,int batches=1);
+Product xmx(Device&,Op,int m,int k,int n,int batches=1,bool autotune=false);
 } // namespace axel

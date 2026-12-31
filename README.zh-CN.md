@@ -20,6 +20,7 @@ build/training
 build/streams
 build/sequence
 build/vision
+build/generality
 build/train adamw 6
 build/train muon 6
 ```
@@ -107,20 +108,21 @@ g++ -std=c++17 -pthread -Iinclude examples/train.cpp build/libaxel.a -lze_loader
 - Muon 会合并同形状大矩阵的计算，同时保留各自的范数归约顺序。两个方向缓冲区和两个方阵缓冲区会复用显存。每个缓冲区按需分配，合批时最多容纳 7,200 万个 BF16 元素。单个矩阵超过这一规模时单独处理。
 - `normalized_gate` 将分组 RMSNorm 和门控投影连在一起。满足形状和梯度依赖条件时，反向传播会在寄存器中重新计算门控分支，省去中间梯度的写回和读取。`mlp` 根据矩阵尺寸选择是否在权重梯度的矩阵乘期间计算 SwiGLU 梯度。其他尺寸使用独立算子。
 - 当 `inject` 直接接入兼容的四路分组 RMSNorm 时，库会合并计算，并保留反向传播需要的 BF16 残差。大矩阵投影可以在生成权重梯度时分块计算平方和。若同一权重也用于词嵌入，更新对应行后会重算受影响的分块。
-- 先用 `mse`、`cross_entropy` 或 `token_loss` 完成记录。每步通过 `feed`、`Device::transfer` 更新输入和目标，再调用 `step`。类别与词元索引必须在有效范围内。目标和索引使用地址固定的设备缓冲区。
-- `cross_entropy` 采用 FP32 分类损失。`token_loss` 使用 BF16 宽词表路径，要求列数至少为 188416 且是 8 的倍数。两条路径的舍入不同。
+- 先用 `mse`、`cross_entropy` 或 `token_loss` 完成记录（或启用 `Options::eval_only` / `compile_forward` 录制无梯度的纯前向评估图）。每步通过 `feed`、`Device::transfer` 更新输入和目标，再调用 `step`（`Options::grad_accum_steps > 1` 时可先多次调用 `accumulate` 再 `step`）。
+- `cross_entropy` 采用 FP32 分类损失；`token_loss` 支持任意词表宽度的融合寄存器驻留路径。两者均支持以负数标签（如 `-1` 或 `-100`）跳过掩码位置的计损与梯度，并按有效词元数动态归一。
+- `Options` 支持自定义 `beta1`、`beta2`、`eps`、`max_grad_norm`（`<= 0` 关闭裁剪）、`Schedule::Cosine` 余弦退火、`Tape::set_lr` 动态覆盖学习率，以及 `Tape::checkpoint` 按段激活重计算。
 
 ## 范围
 
-包含矩阵乘、SwiGLU、分组 RMSNorm、门控残差、共享词嵌入、损失和优化器。[门控残差测试](tests/streams.cpp) 逐项核对融合与分开执行的结果。Xe2 XMX 指令由 C++ 生成，其他设备算子采用 OpenCL C 离线编译。构建与运行均不依赖 PyTorch、Triton 或 oneDNN 运行库。
+包含任意尺寸 XMX 矩阵乘（含尾块与可选 `autotune`）、`bmm`、`LayerNorm`、`GroupNorm`、`GELU`、SwiGLU、分组与门控 RMSNorm、`transpose`/`permute3d`/`concat`/`slice`、二维广播逐元素运算、泛化二维卷积（支持分组、空洞、非方形核与直接 Depthwise）、门控残差、共享词嵌入、损失和优化器。[门控残差测试](tests/streams.cpp) 与 [通用性测试](tests/generality.cpp) 逐项核对融合与参考实现的结果。Xe2 XMX 指令由 C++ 生成，其他设备算子采用 OpenCL C 离线编译。构建与运行均不依赖 PyTorch、Triton 或 oneDNN 运行库。
 
-本版只支持单卡和固定形状。[序列测试](tests/sequence.cpp) 展示因果卷积、门控归一化、分块递归和分组查询注意力的组合。分块递归要求序列长度为 64 的倍数，头维度为 64 或 128。注意力支持外部布尔掩码或由 `index_mask` 生成的稀疏因果掩码，按批、查询、键排列，非零表示可见，序列长度支持 256、512、1024 和 2048。使用前分别加载对应的 `delta` 和 `attention` 模块。
+本版面向单卡固定形状图重放。[序列测试](tests/sequence.cpp) 与 [通用性测试](tests/generality.cpp) 覆盖因果卷积、任意组宽 `gated_rms`、分块递归 `delta_rule`（64 对齐且头宽 64/128 走 nGEN 快路径，任意序列长度与 1..256 头宽自动走因果对齐或通用内核）以及分组查询注意力（既支持 `index_mask` 稀疏掩码路径，也支持不落 `T×T` 矩阵、`O(T)` 显存的 BF16 XMX `flash_attention`，支持无掩码因果/全注意力与 4k+ 长序列）。各算子按需自动加载 `build/` 下对应设备模块。
 
 递归内核按八个相邻值通道划分工作。每个子组在寄存器中保留 FP32 状态，按原顺序执行 XMX 点积。同一组键和值的缩放结果可供多个输出行复用。反向传播保留值梯度、键梯度及状态梯度各自的舍入顺序。头数和行跨度不满足直接生成条件时，库使用离线编译的内核。
 
-仅当掩码由当前训练图的 `index_mask` 生成时，注意力反向才跳过确定不可见的因果区域。不要从外部改写该掩码。
+仅当掩码由当前训练图的 `index_mask` 生成时，显式掩码注意力反向才跳过确定不可见的因果区域。不要从外部改写该掩码。
 
-数据集下载和分词由调用方负责。部分矩阵几何有校准过的分段求和顺序，不能据此推定任意形状都能与其他运行时逐位一致。设备缓冲区在 `Device` 销毁时统一释放。
+数据集下载和分词由调用方负责。部分矩阵几何有校准过的分段求和顺序，不能据此推定任意形状都能与其他运行时逐位一致。`Tape`、`Graph` 与 `Optimizer` 析构时会将显存归还给 `Device` 缓存池复用，也可调用 `Device::trim_cache()` 立即释放。
 
 ## 开源许可和第三方组件
 

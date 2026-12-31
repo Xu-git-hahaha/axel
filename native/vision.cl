@@ -428,3 +428,146 @@ SIMD kernel void bn_dx(global const bf *x,global const bf *dy,global const float
     float v=relu && !out[I]?0.f:wide(dy[I]);
     dx[I]=pack((v-s.x-h*s.y)*(gain[j]*inv[j]));
 }
+
+// ============================================================================
+// Generalized 2D Convolution: rectangular (kh, kw), strides (sh, sw),
+// padding (ph, pw), dilation (dh, dw), arbitrary groups & direct Depthwise.
+// ============================================================================
+SIMD kernel void dwconv2d_fwd(
+    global const bf *x, global const bf *w, global bf *y,
+    uint total_out, uint h, uint wi, uint oh, uint ow, uint c,
+    uint kh, uint kw, uint sh, uint sw, int ph, int pw, uint dh, uint dw) {
+    if (I >= total_out) return;
+    uint ch = I % c, pixel = I / c;
+    uint ow_i = pixel % ow, oh_i = (pixel / ow) % oh, batch = pixel / (oh * ow);
+    int r0 = (int)(oh_i * sh) - ph, c0 = (int)(ow_i * sw) - pw;
+    global const bf *x_b = x + (size_t)batch * h * wi * c + ch;
+    global const bf *w_c = w + (size_t)ch * kh * kw;
+    float acc = 0.f;
+    for (uint kr = 0; kr < kh; ++kr) {
+        int ir = r0 + (int)(kr * dh);
+        if ((uint)ir >= h) continue;
+        for (uint kc = 0; kc < kw; ++kc) {
+            int ic = c0 + (int)(kc * dw);
+            if ((uint)ic < wi)
+                acc = fma(wide(x_b[((size_t)ir * wi + (uint)ic) * c]), wide(w_c[kr * kw + kc]), acc);
+        }
+    }
+    y[I] = pack(acc);
+}
+
+SIMD kernel void dwconv2d_bwd_x(
+    global const bf *dy, global const bf *w, global bf *dx,
+    uint total_in, uint h, uint wi, uint oh, uint ow, uint c,
+    uint kh, uint kw, uint sh, uint sw, int ph, int pw, uint dh, uint dw) {
+    if (I >= total_in) return;
+    uint ch = I % c, pixel = I / c;
+    uint iw_i = pixel % wi, ih_i = (pixel / wi) % h, batch = pixel / (h * wi);
+    global const bf *dy_b = dy + (size_t)batch * oh * ow * c + ch;
+    global const bf *w_c = w + (size_t)ch * kh * kw;
+    float acc = 0.f;
+    for (uint kr = 0; kr < kh; ++kr) {
+        int tr = (int)ih_i + ph - (int)(kr * dh);
+        if (tr < 0 || (uint)tr % sh != 0) continue;
+        uint o_r = (uint)tr / sh;
+        if (o_r >= oh) continue;
+        for (uint kc = 0; kc < kw; ++kc) {
+            int tc = (int)iw_i + pw - (int)(kc * dw);
+            if (tc < 0 || (uint)tc % sw != 0) continue;
+            uint o_c = (uint)tc / sw;
+            if (o_c < ow)
+                acc = fma(wide(dy_b[((size_t)o_r * ow + o_c) * c]), wide(w_c[kr * kw + kc]), acc);
+        }
+    }
+    dx[I] = pack(acc);
+}
+
+SIMD kernel void dwconv2d_bwd_w(
+    global const bf *x, global const bf *dy, global bf *dw_out,
+    uint total_w, uint batches, uint h, uint wi, uint oh, uint ow, uint c,
+    uint kh, uint kw, uint sh, uint sw, int ph, int pw, uint dh, uint dw) {
+    if (I >= total_w) return;
+    uint tap = kh * kw, ch = I / tap, rem = I % tap, kr = rem / kw, kc = rem % kw;
+    float acc = 0.f;
+    for (uint b = 0; b < batches; ++b) {
+        global const bf *x_b = x + (size_t)b * h * wi * c + ch;
+        global const bf *dy_b = dy + (size_t)b * oh * ow * c + ch;
+        for (uint o_r = 0; o_r < oh; ++o_r) {
+            int ir = (int)(o_r * sh) - ph + (int)(kr * dh);
+            if ((uint)ir >= h) continue;
+            for (uint o_c = 0; o_c < ow; ++o_c) {
+                int ic = (int)(o_c * sw) - pw + (int)(kc * dw);
+                if ((uint)ic < wi)
+                    acc = fma(wide(dy_b[((size_t)o_r * ow + o_c) * c]),
+                              wide(x_b[((size_t)ir * wi + (uint)ic) * c]), acc);
+            }
+        }
+    }
+    dw_out[I] = pack(acc);
+}
+
+// Group-major im2col: output is [groups, rows, k_group], where rows = B * oh * ow
+// and k_group = kh * kw * (c_in / groups).
+SIMD kernel void patches_grouped(
+    global const bf *x, global bf *patches,
+    uint total, uint rows, uint h, uint wi, uint oh, uint ow,
+    uint c_in, uint groups, uint kh, uint kw, uint sh, uint sw, int ph, int pw, uint dh, uint dw) {
+    if (I >= total) return;
+    uint cg = c_in / groups, kg = kh * kw * cg;
+    uint g = I / (rows * kg), rem = I % (rows * kg);
+    uint row = rem / kg, col = rem % kg;
+    uint batch = row / (oh * ow), o_r = (row / ow) % oh, o_c = row % ow;
+    uint s = col / cg, ch = g * cg + (col % cg);
+    uint kr = s / kw, kc = s % kw;
+    int ir = (int)(o_r * sh) - ph + (int)(kr * dh);
+    int ic = (int)(o_c * sw) - pw + (int)(kc * dw);
+    patches[I] = ((uint)ir < h && (uint)ic < wi) ? x[((size_t)(batch * h + (uint)ir) * wi + (uint)ic) * c_in + ch] : 0;
+}
+
+SIMD kernel void collect_patches_grouped(
+    global const bf *dpatches, global bf *dx,
+    uint total_in, uint rows, uint h, uint wi, uint oh, uint ow,
+    uint c_in, uint groups, uint kh, uint kw, uint sh, uint sw, int ph, int pw, uint dh, uint dw) {
+    if (I >= total_in) return;
+    uint cg = c_in / groups, kg = kh * kw * cg;
+    uint ch = I % c_in, pixel = I / c_in;
+    uint g = ch / cg, ch_local = ch % cg;
+    uint iw_i = pixel % wi, ih_i = (pixel / wi) % h, batch = pixel / (h * wi);
+    global const bf *dp_g = dpatches + (size_t)g * rows * kg;
+    float acc = 0.f;
+    for (uint kr = 0; kr < kh; ++kr) {
+        int tr = (int)ih_i + ph - (int)(kr * dh);
+        if (tr < 0 || (uint)tr % sh != 0) continue;
+        uint o_r = (uint)tr / sh;
+        if (o_r >= oh) continue;
+        for (uint kc = 0; kc < kw; ++kc) {
+            int tc = (int)iw_i + pw - (int)(kc * dw);
+            if (tc < 0 || (uint)tc % sw != 0) continue;
+            uint o_c = (uint)tc / sw;
+            if (o_c < ow) {
+                uint row = (batch * oh + o_r) * ow + o_c;
+                uint col = (kr * kw + kc) * cg + ch_local;
+                acc += wide(dp_g[(size_t)row * kg + col]);
+            }
+        }
+    }
+    dx[I] = pack(acc);
+}
+
+// Interleave/de-interleave [groups, rows, cout_g] <-> [rows, groups * cout_g]
+SIMD kernel void interleave_groups(
+    global const bf *src, global bf *dst, uint total, uint rows, uint cout_g, uint groups, uint reverse) {
+    if (I >= total) return;
+    uint c_out = groups * cout_g;
+    if (!reverse) {
+        // dst[row, g * cout_g + c] = src[g, row, c]
+        uint row = I / c_out, c_all = I % c_out;
+        uint g = c_all / cout_g, c = c_all % cout_g;
+        dst[I] = src[((size_t)g * rows + row) * cout_g + c];
+    } else {
+        // dst[g, row, c] = src[row, g * cout_g + c]
+        uint g = I / (rows * cout_g), rem = I % (rows * cout_g);
+        uint row = rem / cout_g, c = rem % cout_g;
+        dst[I] = src[(size_t)row * c_out + g * cout_g + c];
+    }
+}

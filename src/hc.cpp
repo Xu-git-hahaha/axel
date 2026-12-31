@@ -181,6 +181,25 @@ std::pair<Tensor&,Tensor*> Tape::gated(Tensor& x,Tensor& down,Tensor& up,int str
     auto& low=silu(*a,float(streams));
     if((streams!=4 && streams!=2) || rows%128 || rows>65536 || k%32 || k<160 || k>256 ||
         width%128 || width<128 || width>8192) {
+        // Generalized XMX fused projected-mixture path for arbitrary stream counts & ranks
+        // without materializing the [rows, streams * width] intermediate logits tensor.
+        if(streams>=2 && streams<=16 && rows%8==0 && width%16==0 && k%16==0) {
+            auto& y=output(rows,width,x.requires_grad||low.requires_grad||up.requires_grad);
+            Grid fgrid{uint32_t(width/16),uint32_t(rows/8)};
+            ops.dispatch("gated_mix_fwd",16,fgrid,low.data,up.data,x.data,y.data,
+                         uint32_t(rows),uint32_t(k),uint32_t(width),uint32_t(streams));
+            vjp.emplace_back([this,&low,&x,&up,&y,streams,width,rows,k,fgrid]{
+                if(!written.count(y.grad))return;
+                auto dx=destination(x);
+                auto dz=graph.temporary<BF16>(2,x.size());
+                ops.dispatch("gated_mix_bwd",16,fgrid,low.data,up.data,x.data,y.grad,dx,dz,
+                             uint32_t(rows),uint32_t(k),uint32_t(width),uint32_t(streams));
+                receive(x,dx);
+                gradient(up,Op::TN,rows,dz,low.data);
+                gradient(low,Op::NN,x.cols,dz,up.data);
+            });
+            return {y,b};
+        }
         auto& wide=linear(low,up);
         return {mix(x,wide,streams),b};
     }
@@ -222,7 +241,7 @@ std::pair<Tensor&,Tensor*> Tape::gated(Tensor& x,Tensor& down,Tensor& up,int str
 }
 BF16* Tape::destination(Tensor& x) {
     if(x.requires_grad && written.insert(x.grad).second)return x.grad;
-    return device.array<BF16>(x.size());
+    return saved_array<BF16>(x.size());
 }
 void Tape::receive(Tensor& x,BF16* term){
     if(x.requires_grad)accumulate(x.grad,term,x.size());
@@ -276,7 +295,7 @@ Tensor& Tape::inject(Tensor& residual,Tensor& values,Tensor& logits) {
         throw std::invalid_argument("Invalid residual injection");
     auto& y=output(values.rows,residual.cols,
                    residual.requires_grad||values.requires_grad||logits.requires_grad);
-    auto weights=device.array<BF16>(logits.size());
+    auto weights=saved_array<BF16>(logits.size());
     ops.dispatch("injection_gate",128,{divup(logits.size(),128)},logits.data,weights,logits.size(),s);
     if(s==4 && h%8==0) {
         injection={residual.data,values.data,weights,y.data,h};

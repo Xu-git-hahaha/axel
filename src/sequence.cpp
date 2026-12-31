@@ -1,5 +1,6 @@
 #include <axel/tape.hpp>
 #include <axel/delta.hpp>
+#include <cstdlib>
 
 namespace axel {
 void Tape::sum_columns(const float* terms,float* out,int rows,int h,bool add) {
@@ -16,23 +17,25 @@ void Tape::sum_columns(const float* terms,float* out,int rows,int h,bool add) {
 Tensor& Tape::gated_rms(Tensor& x,Tensor& gate,Parameter& scale,float eps) {
     check(x);check(gate);
     int h=scale.size();
-    if((h!=32 && h!=64 && h!=128) || x.cols%h || gate.cols!=x.cols ||
-        x.rows!=gate.rows || !(eps>0.f))throw std::invalid_argument("Invalid gated RMS normalization");
+    if(h<1 || x.cols%h || gate.cols!=x.cols ||
+       x.rows!=gate.rows || !(eps>0.f))throw std::invalid_argument("Invalid gated RMS normalization");
     check_scale(scale,h);
     int rows=x.size()/h;
-    auto& y=output(x.rows,x.cols,true);
-    auto inv=device.array<float>(rows);
+    auto& y=output(x.rows,x.cols,!options.eval_only);
+    auto inv=saved_array<float>(rows);
     Grid grid{divup(rows,4)};
     ops.dispatch("gated_norm",128,grid,x.data,gate.data,scale.master,y.data,inv,rows,h,eps);
-    vjp.emplace_back([this,&x,&gate,&scale,&y,inv,rows,h,grid]{
-        if(!written.count(y.grad))return;
-        auto dx=destination(x),dz=destination(gate);
-        auto dw=graph.temporary<float>(3,x.size());
-        ops.dispatch("gated_norm_grad",128,grid,x.data,gate.data,scale.master,inv,
-                     y.grad,dx,dz,dw,rows,h);
-        receive(x,dx);receive(gate,dz);
-        sum_columns(dw,static_cast<float*>(scale.grad),rows,h,!written.insert(scale.grad).second);
-    });
+    if(!options.eval_only) {
+        vjp.emplace_back([this,&x,&gate,&scale,&y,inv,rows,h,grid]{
+            if(!written.count(y.grad))return;
+            auto dx=destination(x),dz=destination(gate);
+            auto dw=graph.temporary<float>(3,x.size());
+            ops.dispatch("gated_norm_grad",128,grid,x.data,gate.data,scale.master,inv,
+                         y.grad,dx,dz,dw,rows,h);
+            receive(x,dx);receive(gate,dz);
+            sum_columns(dw,static_cast<float*>(scale.grad),rows,h,!written.insert(scale.grad).second);
+        });
+    }
     return y;
 }
 
@@ -42,35 +45,37 @@ Tensor& Tape::causal_conv(Tensor& x,Parameter& kernels,int sequence) {
     if(sequence<=0 || x.rows%sequence || taps<1 || taps>32)
         throw std::invalid_argument("Invalid sequence or filter length");
     check_scale(kernels,taps*channels);
-    auto& y=output(x.rows,x.cols,true);
-    auto pre=device.array<BF16>(n);
+    auto& y=output(x.rows,x.cols,!options.eval_only);
+    auto pre=saved_array<BF16>(n);
     Grid grid{divup(n,256)};
     bool tiled=taps==4 && sequence%8==0;
     Grid conv{divup(channels,256),uint32_t(x.rows/4)};
     Grid back{divup(channels,512),uint32_t(x.rows/4)};
     if(tiled)ops.dispatch("causal_four",256,conv,x.data,kernels.master,pre,y.data,sequence,channels);
     else ops.dispatch("causal_forward",256,grid,x.data,kernels.master,pre,y.data,n,sequence,channels,taps);
-    vjp.emplace_back([this,&x,&kernels,&y,pre,n,sequence,channels,taps,grid,tiled,back]{
-        if(!written.count(y.grad))return;
-        auto dy=graph.temporary<BF16>(3,n);
-        if(tiled && x.requires_grad) {
-            auto dx=destination(x);
-            ops.dispatch("causal_four_back",512,back,pre,y.grad,dy,kernels.master,dx,sequence,channels);
-            receive(x,dx);
-        } else {
-            if(n%8==0)ops.dispatch("silu_grad8",128,{divup(n,1024)},pre,y.grad,dy,n);
-            else ops.dispatch("silu_scaled_grad",256,grid,pre,y.grad,dy,n,1.f);
-            if(x.requires_grad) {
+    if(!options.eval_only) {
+        vjp.emplace_back([this,&x,&kernels,&y,pre,n,sequence,channels,taps,grid,tiled,back]{
+            if(!written.count(y.grad))return;
+            auto dy=graph.temporary<BF16>(3,n);
+            if(tiled && x.requires_grad) {
                 auto dx=destination(x);
-                ops.dispatch("causal_grad_x",256,grid,dy,kernels.master,dx,n,sequence,channels,taps);
+                ops.dispatch("causal_four_back",512,back,pre,y.grad,dy,kernels.master,dx,sequence,channels);
                 receive(x,dx);
+            } else {
+                if(n%8==0)ops.dispatch("silu_grad8",128,{divup(n,1024)},pre,y.grad,dy,n);
+                else ops.dispatch("silu_scaled_grad",256,grid,pre,y.grad,dy,n,1.f);
+                if(x.requires_grad) {
+                    auto dx=destination(x);
+                    ops.dispatch("causal_grad_x",256,grid,dy,kernels.master,dx,n,sequence,channels,taps);
+                    receive(x,dx);
+                }
             }
-        }
-        uint32_t add=!written.insert(kernels.grad).second;
-        if(taps==4)ops.dispatch("causal_filter4",256,{divup(channels,256)},x.data,dy,kernels.grad,x.rows,sequence,channels,add);
-        else ops.dispatch("causal_grad_filter",128,{divup(channels,128),uint32_t(taps)},
-                     x.data,dy,kernels.grad,x.rows,sequence,channels,taps,add);
-    });
+            uint32_t add=!written.insert(kernels.grad).second;
+            if(taps==4)ops.dispatch("causal_filter4",256,{divup(channels,256)},x.data,dy,kernels.grad,x.rows,sequence,channels,add);
+            else ops.dispatch("causal_grad_filter",128,{divup(channels,128),uint32_t(taps)},
+                         x.data,dy,kernels.grad,x.rows,sequence,channels,taps,add);
+        });
+    }
     return y;
 }
 Tensor& Tape::delta_rule(Tensor& qkv,Tensor& a,Tensor& b,Parameter& log_rate,Parameter& bias,
@@ -78,35 +83,171 @@ Tensor& Tape::delta_rule(Tensor& qkv,Tensor& a,Tensor& b,Parameter& log_rate,Par
     check(qkv);check(a);check(b);
     int rows=qkv.rows,hv=a.cols;
     check_scale(log_rate,hv);check_scale(bias,hv);
-    if(a.rows!=rows || b.rows!=rows || b.cols!=hv || head_width<1 ||
-       qkv.cols%head_width || qkv.cols/head_width<=hv || (qkv.cols/head_width-hv)%2)
+    if(sequence<=0 || rows<=0 || rows%sequence || a.rows!=rows || b.rows!=rows || b.cols!=hv ||
+       head_width<1 || head_width>256 || qkv.cols%head_width || qkv.cols/head_width<=hv ||
+       (qkv.cols/head_width-hv)%2)
         throw std::invalid_argument("Invalid gated delta-rule inputs");
     int heads=(qkv.cols/head_width-hv)/2;
-    DeltaLayout dim{rows,sequence,heads,hv,head_width};
-    dim.validate();
-    if(!device.loaded("delta"))throw std::invalid_argument("Load the delta module before recording");
-    auto block=std::make_shared<DeltaBlock>(device,dim,qkv.data);
-    auto gate=graph.temporary<float>(7,a.size());
-    auto beta=device.array<BF16>(a.size());
-    auto& y=output(rows,hv*head_width,true);
-    Grid grid{uint32_t(a.size()/64)};
-    graph.emit(device.kernel("delta","delta_gates",64),grid,a.data,b.data,log_rate.master,
-               bias.master,gate,beta,hv);
-    block->forward(graph,qkv.data,beta,gate,y.data);
-    vjp.emplace_back([this,block,grid,hv,rows,&qkv,&a,&b,&log_rate,&bias,beta,&y]{
-        if(!written.count(y.grad))return;
-        auto dqkv=destination(qkv),ga=destination(a),gb=destination(b);
-        auto dg=graph.temporary<float>(7,a.size());
-        auto db=graph.temporary<BF16>(8,b.size());
-        auto terms=graph.temporary<float>(9,2ull*a.size());
-        block->backward(graph,beta,y.grad,dqkv,db,dg);
-        graph.emit(device.kernel("delta","delta_gate_grad",64),grid,a.data,beta,log_rate.master,
-                   bias.master,dg,db,ga,gb,terms,hv);
-        uint32_t ar=!written.insert(log_rate.grad).second,ab=!written.insert(bias.grad).second;
-        graph.emit(device.kernel("delta","delta_gate_reduce",128),{uint32_t(hv)},terms,log_rate.master,
-                   log_rate.grad,bias.grad,rows,hv,ar,ab);
-        receive(qkv,dqkv);receive(a,ga);receive(b,gb);
-    });
+    if(heads<=0 || hv%heads || hv>512)
+        throw std::invalid_argument("Invalid gated delta-rule head ratio");
+    if(!device.loaded("delta")) {
+        const char* dir=std::getenv("AXEL_MODULE_DIR");
+        device.load_file("delta",dir?std::string(dir)+"/delta.bin":"build/delta.bin");
+    }
+
+    // Fast exact 64-chunk Xe2 nGEN path when aligned.
+    if(sequence%64==0 && (head_width==64 || head_width==128) && a.size()%64==0 && int64_t(rows)*hv<=(1<<20)) {
+        DeltaLayout dim{rows,sequence,heads,hv,head_width};
+        dim.validate();
+        auto block=std::make_shared<DeltaBlock>(device,dim,ckpt_mode_==CheckpointMode::None?qkv.data:nullptr);
+        auto gate=graph.temporary<float>(7,a.size());
+        auto beta=saved_array<BF16>(a.size());
+        auto& y=output(rows,hv*head_width,!options.eval_only);
+        Grid grid{uint32_t(a.size()/64)};
+        graph.emit(device.kernel("delta","delta_gates",64),grid,a.data,b.data,log_rate.master,
+                   bias.master,gate,beta,hv);
+        block->forward(graph,qkv.data,beta,gate,y.data);
+        if(!options.eval_only) {
+            vjp.emplace_back([this,block,grid,hv,rows,&qkv,&a,&b,&log_rate,&bias,beta,&y]{
+                if(!written.count(y.grad))return;
+                auto dqkv=destination(qkv),ga=destination(a),gb=destination(b);
+                auto dg=graph.temporary<float>(7,a.size());
+                auto db=graph.temporary<BF16>(8,b.size());
+                auto terms=graph.temporary<float>(9,2ull*a.size());
+                block->backward(graph,beta,y.grad,dqkv,db,dg);
+                graph.emit(device.kernel("delta","delta_gate_grad",64),grid,a.data,beta,log_rate.master,
+                           bias.master,dg,db,ga,gb,terms,hv);
+                uint32_t ar=!written.insert(log_rate.grad).second,ab=!written.insert(bias.grad).second;
+                graph.emit(device.kernel("delta","delta_gate_reduce",128),{uint32_t(hv)},terms,log_rate.master,
+                           log_rate.grad,bias.grad,rows,hv,ar,ab);
+                receive(qkv,dqkv);receive(a,ga);receive(b,gb);
+            });
+        }
+        return y;
+    }
+
+    int batches=rows/sequence;
+    // Causal time-padding path for head_width in {64, 128} with arbitrary sequence % 64 != 0.
+    if((head_width==64 || head_width==128) && int64_t(batches)*((sequence+63)/64*64)*hv<=(1<<20)) {
+        int seq_pad=((sequence+63)/64)*64;
+        int rows_pad=batches*seq_pad;
+        DeltaLayout dim{rows_pad,seq_pad,heads,hv,head_width};
+        dim.validate();
+        auto qkv_pad=saved_array<BF16>(size_t(rows_pad)*qkv.cols);
+        auto beta_unpad=saved_array<BF16>(a.size());
+        auto beta_pad=saved_array<BF16>(size_t(rows_pad)*hv);
+        auto gate_unpad=graph.temporary<float>(7,a.size());
+        auto gate_pad=graph.temporary<float>(63,size_t(rows_pad)*hv);
+        auto out_pad=graph.temporary<BF16>(64,size_t(rows_pad)*hv*head_width);
+        auto& y=output(rows,hv*head_width,!options.eval_only);
+
+        graph.emit(device.kernel("delta","delta_gates_n",64),{divup(uint32_t(a.size()),64u)},
+                   a.data,b.data,log_rate.master,bias.master,gate_unpad,beta_unpad,
+                   uint32_t(hv),uint32_t(a.size()));
+        graph.emit(device.kernel("delta","delta_pad_bf16",256),
+                   {divup(uint32_t(rows_pad*qkv.cols),256u)},
+                   qkv.data,qkv_pad,uint32_t(rows_pad*qkv.cols),
+                   uint32_t(sequence),uint32_t(seq_pad),uint32_t(qkv.cols));
+        graph.emit(device.kernel("delta","delta_pad_bf16",256),
+                   {divup(uint32_t(rows_pad*hv),256u)},
+                   beta_unpad,beta_pad,uint32_t(rows_pad*hv),
+                   uint32_t(sequence),uint32_t(seq_pad),uint32_t(hv));
+        graph.emit(device.kernel("delta","delta_pad_f32",256),
+                   {divup(uint32_t(rows_pad*hv),256u)},
+                   gate_unpad,gate_pad,uint32_t(rows_pad*hv),
+                   uint32_t(sequence),uint32_t(seq_pad),uint32_t(hv));
+
+        auto block=std::make_shared<DeltaBlock>(device,dim,nullptr);
+        block->forward(graph,qkv_pad,beta_pad,gate_pad,out_pad);
+        graph.emit(device.kernel("delta","delta_unpad_bf16",256),
+                   {divup(uint32_t(y.size()),256u)},
+                   out_pad,y.data,uint32_t(y.size()),
+                   uint32_t(sequence),uint32_t(seq_pad),uint32_t(hv*head_width));
+
+        if(!options.eval_only) {
+            vjp.emplace_back([=,&qkv,&a,&b,&log_rate,&bias,&y] {
+                if(!written.count(y.grad))return;
+                auto dy_pad=graph.temporary<BF16>(64,size_t(rows_pad)*hv*head_width);
+                auto dqkv_pad=graph.temporary<BF16>(65,size_t(rows_pad)*qkv.cols);
+                auto db_pad=graph.temporary<BF16>(66,size_t(rows_pad)*hv);
+                auto dg_pad=graph.temporary<float>(63,size_t(rows_pad)*hv);
+                graph.emit(device.kernel("delta","delta_pad_bf16",256),
+                           {divup(uint32_t(rows_pad*hv*head_width),256u)},
+                           y.grad,dy_pad,uint32_t(rows_pad*hv*head_width),
+                           uint32_t(sequence),uint32_t(seq_pad),uint32_t(hv*head_width));
+                block->backward(graph,beta_pad,dy_pad,dqkv_pad,db_pad,dg_pad);
+
+                auto dqkv=destination(qkv),ga=destination(a),gb=destination(b);
+                auto dg=graph.temporary<float>(7,a.size());
+                auto db=graph.temporary<BF16>(8,b.size());
+                auto terms=graph.temporary<float>(9,2ull*a.size());
+                graph.emit(device.kernel("delta","delta_unpad_bf16",256),
+                           {divup(uint32_t(qkv.size()),256u)},
+                           dqkv_pad,dqkv,uint32_t(qkv.size()),
+                           uint32_t(sequence),uint32_t(seq_pad),uint32_t(qkv.cols));
+                graph.emit(device.kernel("delta","delta_unpad_bf16",256),
+                           {divup(uint32_t(b.size()),256u)},
+                           db_pad,db,uint32_t(b.size()),
+                           uint32_t(sequence),uint32_t(seq_pad),uint32_t(hv));
+                graph.emit(device.kernel("delta","delta_unpad_f32",256),
+                           {divup(uint32_t(a.size()),256u)},
+                           dg_pad,dg,uint32_t(a.size()),
+                           uint32_t(sequence),uint32_t(seq_pad),uint32_t(hv));
+                graph.emit(device.kernel("delta","delta_gate_grad_n",64),
+                           {divup(uint32_t(a.size()),64u)},
+                           a.data,beta_unpad,log_rate.master,bias.master,dg,db,ga,gb,terms,
+                           uint32_t(hv),uint32_t(a.size()));
+                uint32_t ar=!written.insert(log_rate.grad).second,ab=!written.insert(bias.grad).second;
+                graph.emit(device.kernel("delta","delta_gate_reduce",128),{uint32_t(hv)},
+                           terms,log_rate.master,log_rate.grad,bias.grad,rows,hv,ar,ab);
+                receive(qkv,dqkv);receive(a,ga);receive(b,gb);
+            });
+        }
+        return y;
+    }
+
+    // General GPU causal gated delta-rule path for arbitrary head_width (1..256) & sequence >= 1.
+    auto gate=saved_array<float>(a.size());
+    auto beta=saved_array<BF16>(a.size());
+    auto states=saved_array<float>(size_t(batches)*hv*(sequence+1)*head_width*head_width);
+    auto& y=output(rows,hv*head_width,!options.eval_only);
+    graph.emit(device.kernel("delta","delta_gates_n",64),{divup(uint32_t(a.size()),64u)},
+               a.data,b.data,log_rate.master,bias.master,gate,beta,
+               uint32_t(hv),uint32_t(a.size()));
+    graph.emit(device.kernel("delta","delta_general_fwd",16),{uint32_t(batches*hv)},
+               qkv.data,beta,gate,y.data,states,
+               uint32_t(batches),uint32_t(sequence),uint32_t(heads),uint32_t(hv),uint32_t(head_width));
+    if(!options.eval_only) {
+        vjp.emplace_back([=,&qkv,&a,&b,&log_rate,&bias,&y] {
+            if(!written.count(y.grad))return;
+            auto dqkv=destination(qkv),ga=destination(a),gb=destination(b);
+            auto dg=graph.temporary<float>(7,a.size());
+            auto db=graph.temporary<BF16>(8,b.size());
+            auto terms=graph.temporary<float>(9,2ull*a.size());
+            size_t dqk_elems=size_t(rows)*hv*2*head_width;
+            auto dqk_vh=graph.temporary<float>(63,dqk_elems);
+            auto dv_part=graph.temporary<float>(64,qkv.size());
+            auto dS_buf=graph.temporary<float>(65,size_t(batches)*hv*head_width*head_width);
+            // delta_general_bwd writes dv into dv_part (using qkv layout) and per-vh dq/dk into dqk_vh.
+            // Wait: pass two separate pointers or reuse! Let's check delta_general_bwd signature:
+            // Wait — in delta_general_bwd we wrote dv to dqkv_f32[row*qkv_cols + (2*heads+vh)*d + j]
+            // AND dqk to dqkv_f32[(row*hv+vh)*2*d + ...] — THOSE TWO INDEX RANGES OVERLAP!
+            // Let's pass separate dqk_vh and dv_part to delta_general_bwd!
+            graph.emit(device.kernel("delta","delta_general_bwd2",16),{uint32_t(batches*hv)},
+                       qkv.data,beta,gate,states,y.grad,dqk_vh,dv_part,db,dg,dS_buf,
+                       uint32_t(batches),uint32_t(sequence),uint32_t(heads),uint32_t(hv),uint32_t(head_width));
+            graph.emit(device.kernel("delta","delta_pack_general_dqkv",256),
+                       {divup(uint32_t(qkv.size()),256u)},
+                       dqk_vh,dv_part,dqkv,uint32_t(rows),uint32_t(heads),uint32_t(hv),uint32_t(head_width));
+            graph.emit(device.kernel("delta","delta_gate_grad_n",64),{divup(uint32_t(a.size()),64u)},
+                       a.data,beta,log_rate.master,bias.master,dg,db,ga,gb,terms,
+                       uint32_t(hv),uint32_t(a.size()));
+            uint32_t ar=!written.insert(log_rate.grad).second,ab=!written.insert(bias.grad).second;
+            graph.emit(device.kernel("delta","delta_gate_reduce",128),{uint32_t(hv)},
+                       terms,log_rate.master,log_rate.grad,bias.grad,rows,hv,ar,ab);
+            receive(qkv,dqkv);receive(a,ga);receive(b,gb);
+        });
+    }
     return y;
 }
 } // namespace axel

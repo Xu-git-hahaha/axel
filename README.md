@@ -32,10 +32,11 @@ The [benchmark guide](benchmarks/README.md) covers inputs, initialization, optim
 
 ## How it works
 
-- [Tape](include/axel/tape.hpp) records training once for fixed tensor shapes. Step inputs are copied into stable buffers before replay.
-- [XMX scheduling](src/xmx.cpp) selects matrix tiles from the output dimensions and reduction length. Independent gradient products can share a dispatch. Each workgroup retains the original reduction order for its output tile.
+- [Tape](include/axel/tape.hpp) records training once for fixed tensor shapes, with optional per-segment `checkpoint()` recomputation, micro-batch `accumulate()`, and zero-gradient `eval_only` / `compile_forward()` execution. `Device` pools and recycles freed device allocations.
+- [XMX scheduling](src/xmx.cpp) selects matrix tiles from the output dimensions, reduction length and Xe2 core count (with optional runtime `autotune`), and routes unaligned tail dimensions through SLM-tiled XMX DPAS or selective 32-aligned padding instead of scalar fallback.
+- [Sequence and core operations](src/attention.cpp) include `O(T)`-memory BF16 XMX `flash_attention` for arbitrary sequence lengths and 4k+ contexts, arbitrary-length/head-width gated `delta_rule`, `layer_norm`, `group_norm`, `gelu`, `bmm`, `transpose`, `permute3d`, `concat`, `slice`, 2D broadcasting, and generalized `conv2d` (rectangular, dilated, grouped and direct depthwise).
 - [Vision operations](src/vision.cpp) use NHWC data and can fuse batch normalization, a residual addition and ReLU while preserving the two BF16 rounding points.
-- [Optimizers](src/train.cpp) support AdamW, momentum SGD and Muon. Gradient norm grouping preserves tile order. The language example uses compact storage for eligible parameters.
+- [Optimizers and losses](src/train.cpp) support AdamW, momentum SGD and Muon with configurable `beta1`, `beta2`, `eps`, `max_grad_norm`, cosine or overridden learning-rate schedules, register-resident `token_loss` across arbitrary vocabulary sizes, and negative `ignore_index` target masking.
 - [Device code](native/) combines Xe2 instructions emitted through nGEN with offline-compiled OpenCL C. The runtime is single-device and does not implement distributed training.
 
 ## Training throughput

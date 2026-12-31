@@ -504,3 +504,399 @@ TEACHER(256)
 TEACHER(512)
 TEACHER(1024)
 TEACHER(2048)
+
+// ============================================================================
+// BF16 XMX FlashAttention-2 (O(T) memory, online softmax, causal / full / mask,
+// arbitrary sequence length T >= 1, GQA/MHA, zero T x T score materialization).
+// ============================================================================
+#define DEFINE_FLASH_FWD(SUFFIX, MAX_DC, MAX_D) \
+SIMD __attribute__((reqd_work_group_size(64,1,1))) \
+kernel void flash_attn_fwd##SUFFIX( \
+    global const bf *q, global const bf *k, global const bf *v, \
+    global const uchar *mask, global bf *out, global float *lse, \
+    uint t, uint d, uint h, uint kv, float scale, uint causal, uint has_mask) { \
+    local ushort slm_q[32 * MAX_D]; \
+    local ushort slm_kv[16 * MAX_D]; \
+    uint q_blk = get_group_id(0) * 32; \
+    uint bh_id = get_group_id(1); \
+    uint batch = bh_id / h, head = bh_id % h, rep = h / kv, kv_head = head / rep; \
+    uint sg = get_sub_group_id(), lane = get_sub_group_local_id(), lid = get_local_id(0); \
+    uint q_base = q_blk + sg * 8; \
+    uint q_elems = 32 * d, kv_elems = 16 * d, dc_count = d / 16; \
+    for (uint idx = lid; idx < q_elems; idx += 64) { \
+        uint qr = q_blk + idx / d, qc = idx % d; \
+        slm_q[idx] = qr < t ? q[((batch * t + qr) * h + head) * d + qc] : 0; \
+    } \
+    float m_i[8], l_i[8]; \
+    for (uint r = 0; r < 8; ++r) { m_i[r] = -INFINITY; l_i[r] = 0.f; } \
+    float8 acc[MAX_DC]; \
+    for (uint dc = 0; dc < MAX_DC; ++dc) acc[dc] = 0.f; \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+    uint max_k = causal ? min(t, q_blk + 32) : t; \
+    for (uint kb = 0; kb < max_k; kb += 16) { \
+        for (uint idx = lid; idx < kv_elems; idx += 64) { \
+            uint kr = kb + idx / d, kc = idx % d; \
+            slm_kv[idx] = kr < t ? k[((batch * t + kr) * kv + kv_head) * d + kc] : 0; \
+        } \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        float8 s = 0.f; \
+        for (uint kd = 0; kd < d; kd += 16) { \
+            short8 qa; \
+            for (uint r = 0; r < 8; ++r) qa[r] = as_short(slm_q[(sg * 8 + r) * d + kd + lane]); \
+            ushort16 kb_vec; \
+            for (uint p = 0; p < 16; ++p) kb_vec[p] = slm_kv[lane * d + kd + p]; \
+            s = intel_sub_group_bf16_bf16_matrix_mad_k16(qa, as_int8(kb_vec), s); \
+        } \
+        short8 pa; \
+        float alpha_row[8]; \
+        uint k_col = kb + lane; \
+        for (uint r = 0; r < 8; ++r) { \
+            uint q_row = q_base + r; \
+            bool valid = (q_row < t) && (k_col < t) && (!causal || k_col <= q_row); \
+            if (valid && has_mask) valid = mask[(batch * t + q_row) * t + k_col] != 0; \
+            float sval = valid ? s[r] * scale : -INFINITY; \
+            float rmax = sub_group_reduce_max(sval); \
+            float m_new = fmax(m_i[r], rmax); \
+            float alpha = (m_i[r] == -INFINITY || m_new == -INFINITY) ? 0.f : exp(m_i[r] - m_new); \
+            float pval = (m_new == -INFINITY || sval == -INFINITY) ? 0.f : exp(sval - m_new); \
+            l_i[r] = l_i[r] * alpha + sub_group_reduce_add(pval); \
+            m_i[r] = m_new; \
+            alpha_row[r] = alpha; \
+            pa[r] = as_short(pack(pval)); \
+        } \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        for (uint idx = lid; idx < kv_elems; idx += 64) { \
+            uint vr = kb + idx / d, vc = idx % d; \
+            slm_kv[idx] = vr < t ? v[((batch * t + vr) * kv + kv_head) * d + vc] : 0; \
+        } \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        for (uint dc = 0; dc < dc_count; ++dc) { \
+            for (uint r = 0; r < 8; ++r) acc[dc][r] *= alpha_row[r]; \
+            ushort16 vb_vec; \
+            for (uint p = 0; p < 16; ++p) vb_vec[p] = slm_kv[p * d + dc * 16 + lane]; \
+            acc[dc] = intel_sub_group_bf16_bf16_matrix_mad_k16(pa, as_int8(vb_vec), acc[dc]); \
+        } \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+    } \
+    for (uint r = 0; r < 8; ++r) { \
+        uint q_row = q_base + r; \
+        if (q_row < t) { \
+            float inv_l = l_i[r] > 0.f ? 1.f / l_i[r] : 0.f; \
+            if (lane == 0) lse[bh_id * t + q_row] = l_i[r] > 0.f ? (m_i[r] + log(l_i[r])) : -INFINITY; \
+            for (uint dc = 0; dc < dc_count; ++dc) \
+                out[((batch * t + q_row) * h + head) * d + dc * 16 + lane] = pack(acc[dc][r] * inv_l); \
+        } \
+    } \
+}
+
+DEFINE_FLASH_FWD(128, 8, 128)
+DEFINE_FLASH_FWD(256, 16, 256)
+
+SIMD kernel void flash_bwd_prep(global const bf *out, global const bf *dout,
+                                global float *dsum, uint total_rows, uint t, uint h, uint d) {
+    uint row_h = I / 16, lane = L;
+    if (row_h >= total_rows * h) return;
+    uint row = row_h / h, head = row_h % h, batch = row / t, q_row = row % t;
+    uint base = (row * h + head) * d;
+    float s = 0.f;
+    for (uint c = lane; c < d; c += 16)
+        s = fma(wide(out[base + c]), wide(dout[base + c]), s);
+    s = sub_group_reduce_add(s);
+    if (lane == 0) dsum[(batch * h + head) * t + q_row] = s;
+}
+
+#define DEFINE_FLASH_BWD_DQ(SUFFIX, MAX_DC, MAX_D) \
+SIMD __attribute__((reqd_work_group_size(64,1,1))) \
+kernel void flash_attn_bwd_dq##SUFFIX( \
+    global const bf *q, global const bf *k, global const bf *v, global const bf *dout, \
+    global const uchar *mask, global const float *lse, global const float *dsum, \
+    global bf *dq, uint t, uint d, uint h, uint kv, float scale, uint causal, uint has_mask) { \
+    local ushort slm_q[32 * MAX_D]; \
+    local ushort slm_do[32 * MAX_D]; \
+    local ushort slm_kv[16 * MAX_D]; \
+    uint q_blk = get_group_id(0) * 32, bh_id = get_group_id(1); \
+    uint batch = bh_id / h, head = bh_id % h, kv_head = head / (h / kv); \
+    uint sg = get_sub_group_id(), lane = get_sub_group_local_id(), lid = get_local_id(0); \
+    uint q_base = q_blk + sg * 8, q_elems = 32 * d, kv_elems = 16 * d, dc_count = d / 16; \
+    for (uint idx = lid; idx < q_elems; idx += 64) { \
+        uint qr = q_blk + idx / d, qc = idx % d; \
+        uint off = ((batch * t + qr) * h + head) * d + qc; \
+        slm_q[idx] = qr < t ? q[off] : 0; \
+        slm_do[idx] = qr < t ? dout[off] : 0; \
+    } \
+    float lse_r[8], dsum_r[8]; \
+    for (uint r = 0; r < 8; ++r) { \
+        uint qr = q_base + r; \
+        lse_r[r] = qr < t ? lse[bh_id * t + qr] : -INFINITY; \
+        dsum_r[r] = qr < t ? dsum[bh_id * t + qr] : 0.f; \
+    } \
+    float8 dq_acc[MAX_DC]; \
+    for (uint dc = 0; dc < MAX_DC; ++dc) dq_acc[dc] = 0.f; \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+    uint max_k = causal ? min(t, q_blk + 32) : t; \
+    for (uint kb = 0; kb < max_k; kb += 16) { \
+        for (uint idx = lid; idx < kv_elems; idx += 64) { \
+            uint kr = kb + idx / d, kc = idx % d; \
+            slm_kv[idx] = kr < t ? v[((batch * t + kr) * kv + kv_head) * d + kc] : 0; \
+        } \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        float8 dp = 0.f; \
+        for (uint kd = 0; kd < d; kd += 16) { \
+            short8 doa; \
+            for (uint r = 0; r < 8; ++r) doa[r] = as_short(slm_do[(sg * 8 + r) * d + kd + lane]); \
+            ushort16 vb; \
+            for (uint p = 0; p < 16; ++p) vb[p] = slm_kv[lane * d + kd + p]; \
+            dp = intel_sub_group_bf16_bf16_matrix_mad_k16(doa, as_int8(vb), dp); \
+        } \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        for (uint idx = lid; idx < kv_elems; idx += 64) { \
+            uint kr = kb + idx / d, kc = idx % d; \
+            slm_kv[idx] = kr < t ? k[((batch * t + kr) * kv + kv_head) * d + kc] : 0; \
+        } \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        float8 s = 0.f; \
+        for (uint kd = 0; kd < d; kd += 16) { \
+            short8 qa; \
+            for (uint r = 0; r < 8; ++r) qa[r] = as_short(slm_q[(sg * 8 + r) * d + kd + lane]); \
+            ushort16 kb_vec; \
+            for (uint p = 0; p < 16; ++p) kb_vec[p] = slm_kv[lane * d + kd + p]; \
+            s = intel_sub_group_bf16_bf16_matrix_mad_k16(qa, as_int8(kb_vec), s); \
+        } \
+        short8 ds_a; \
+        uint k_col = kb + lane; \
+        for (uint r = 0; r < 8; ++r) { \
+            uint q_row = q_base + r; \
+            bool valid = (q_row < t) && (k_col < t) && (!causal || k_col <= q_row); \
+            if (valid && has_mask) valid = mask[(batch * t + q_row) * t + k_col] != 0; \
+            float pval = (valid && lse_r[r] > -1.e30f) ? exp(s[r] * scale - lse_r[r]) : 0.f; \
+            ds_a[r] = as_short(pack(pval * (dp[r] - dsum_r[r]) * scale)); \
+        } \
+        for (uint dc = 0; dc < dc_count; ++dc) { \
+            ushort16 kb_col; \
+            for (uint p = 0; p < 16; ++p) kb_col[p] = slm_kv[p * d + dc * 16 + lane]; \
+            dq_acc[dc] = intel_sub_group_bf16_bf16_matrix_mad_k16(ds_a, as_int8(kb_col), dq_acc[dc]); \
+        } \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+    } \
+    for (uint r = 0; r < 8; ++r) { \
+        uint q_row = q_base + r; \
+        if (q_row < t) { \
+            for (uint dc = 0; dc < dc_count; ++dc) \
+                dq[((batch * t + q_row) * h + head) * d + dc * 16 + lane] = pack(dq_acc[dc][r]); \
+        } \
+    } \
+}
+
+DEFINE_FLASH_BWD_DQ(128, 8, 128)
+DEFINE_FLASH_BWD_DQ(256, 16, 256)
+
+#define DEFINE_FLASH_BWD_DKV(SUFFIX, MAX_DC, MAX_D) \
+SIMD __attribute__((reqd_work_group_size(64,1,1))) \
+kernel void flash_attn_bwd_dkv##SUFFIX( \
+    global const bf *q, global const bf *k, global const bf *v, global const bf *dout, \
+    global const uchar *mask, global const float *lse, global const float *dsum, \
+    global bf *dk, global bf *dv, uint t, uint d, uint h, uint kv, \
+    float scale, uint causal, uint has_mask, uint write_dk, uint write_dv) { \
+    local ushort slm_k[32 * MAX_D]; \
+    local ushort slm_v[32 * MAX_D]; \
+    local ushort slm_qo[16 * MAX_D]; \
+    uint k_blk = get_group_id(0) * 32, bkv = get_group_id(1); \
+    uint batch = bkv / kv, kv_head = bkv % kv, rep = h / kv; \
+    uint sg = get_sub_group_id(), lane = get_sub_group_local_id(), lid = get_local_id(0); \
+    uint k_base = k_blk + sg * 8, kv_elems = 32 * d, q_elems = 16 * d, dc_count = d / 16; \
+    for (uint idx = lid; idx < kv_elems; idx += 64) { \
+        uint kr = k_blk + idx / d, kc = idx % d; \
+        uint off = ((batch * t + kr) * kv + kv_head) * d + kc; \
+        slm_k[idx] = kr < t ? k[off] : 0; \
+        slm_v[idx] = kr < t ? v[off] : 0; \
+    } \
+    float8 dk_acc[MAX_DC], dv_acc[MAX_DC]; \
+    for (uint dc = 0; dc < MAX_DC; ++dc) { dk_acc[dc] = 0.f; dv_acc[dc] = 0.f; } \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+    uint q_start = causal ? (k_blk & ~15u) : 0; \
+    for (uint rh = 0; rh < rep; ++rh) { \
+        uint head = kv_head * rep + rh, bh_id = batch * h + head; \
+        for (uint qb = q_start; qb < t; qb += 16) { \
+            uint q_col = qb + lane; \
+            float lse_q = q_col < t ? lse[bh_id * t + q_col] : -INFINITY; \
+            float dsum_q = q_col < t ? dsum[bh_id * t + q_col] : 0.f; \
+            for (uint idx = lid; idx < q_elems; idx += 64) { \
+                uint qr = qb + idx / d, qc = idx % d; \
+                slm_qo[idx] = qr < t ? dout[((batch * t + qr) * h + head) * d + qc] : 0; \
+            } \
+            barrier(CLK_LOCAL_MEM_FENCE); \
+            float8 dpt = 0.f; \
+            for (uint kd = 0; kd < d; kd += 16) { \
+                short8 va; \
+                for (uint r = 0; r < 8; ++r) va[r] = as_short(slm_v[(sg * 8 + r) * d + kd + lane]); \
+                ushort16 dob; \
+                for (uint p = 0; p < 16; ++p) dob[p] = slm_qo[lane * d + kd + p]; \
+                dpt = intel_sub_group_bf16_bf16_matrix_mad_k16(va, as_int8(dob), dpt); \
+            } \
+            ushort16 do_cols[MAX_DC]; \
+            if (write_dv) { \
+                for (uint dc = 0; dc < dc_count; ++dc) \
+                    for (uint p = 0; p < 16; ++p) do_cols[dc][p] = slm_qo[p * d + dc * 16 + lane]; \
+            } \
+            barrier(CLK_LOCAL_MEM_FENCE); \
+            for (uint idx = lid; idx < q_elems; idx += 64) { \
+                uint qr = qb + idx / d, qc = idx % d; \
+                slm_qo[idx] = qr < t ? q[((batch * t + qr) * h + head) * d + qc] : 0; \
+            } \
+            barrier(CLK_LOCAL_MEM_FENCE); \
+            float8 st = 0.f; \
+            for (uint kd = 0; kd < d; kd += 16) { \
+                short8 ka; \
+                for (uint r = 0; r < 8; ++r) ka[r] = as_short(slm_k[(sg * 8 + r) * d + kd + lane]); \
+                ushort16 qb_vec; \
+                for (uint p = 0; p < 16; ++p) qb_vec[p] = slm_qo[lane * d + kd + p]; \
+                st = intel_sub_group_bf16_bf16_matrix_mad_k16(ka, as_int8(qb_vec), st); \
+            } \
+            short8 pt_a, dst_a; \
+            for (uint r = 0; r < 8; ++r) { \
+                uint k_row = k_base + r; \
+                bool valid = (k_row < t) && (q_col < t) && (!causal || k_row <= q_col); \
+                if (valid && has_mask) valid = mask[(batch * t + q_col) * t + k_row] != 0; \
+                float pval = (valid && lse_q > -1.e30f) ? exp(st[r] * scale - lse_q) : 0.f; \
+                pt_a[r] = as_short(pack(pval)); \
+                dst_a[r] = as_short(pack(pval * (dpt[r] - dsum_q) * scale)); \
+            } \
+            if (write_dv) { \
+                for (uint dc = 0; dc < dc_count; ++dc) \
+                    dv_acc[dc] = intel_sub_group_bf16_bf16_matrix_mad_k16(pt_a, as_int8(do_cols[dc]), dv_acc[dc]); \
+            } \
+            if (write_dk) { \
+                for (uint dc = 0; dc < dc_count; ++dc) { \
+                    ushort16 q_cols; \
+                    for (uint p = 0; p < 16; ++p) q_cols[p] = slm_qo[p * d + dc * 16 + lane]; \
+                    dk_acc[dc] = intel_sub_group_bf16_bf16_matrix_mad_k16(dst_a, as_int8(q_cols), dk_acc[dc]); \
+                } \
+            } \
+            barrier(CLK_LOCAL_MEM_FENCE); \
+        } \
+    } \
+    for (uint r = 0; r < 8; ++r) { \
+        uint k_row = k_base + r; \
+        if (k_row < t) { \
+            uint base = ((batch * t + k_row) * kv + kv_head) * d; \
+            if (write_dk) for (uint dc = 0; dc < dc_count; ++dc) dk[base + dc * 16 + lane] = pack(dk_acc[dc][r]); \
+            if (write_dv) for (uint dc = 0; dc < dc_count; ++dc) dv[base + dc * 16 + lane] = pack(dv_acc[dc][r]); \
+        } \
+    } \
+}
+
+DEFINE_FLASH_BWD_DKV(128, 8, 128)
+DEFINE_FLASH_BWD_DKV(256, 16, 256)
+
+// General streaming online-softmax fallback for arbitrary head_width (non-multiple of 16 or > 256).
+SIMD kernel void flash_attn_fwd_general(
+    global const bf *q, global const bf *k, global const bf *v,
+    global const uchar *mask, global bf *out, global float *lse,
+    uint t, uint d, uint h, uint kv, float scale, uint causal, uint has_mask) {
+    uint q_row = get_group_id(0), bh_id = get_group_id(1), lane = L;
+    if (q_row >= t) return;
+    uint batch = bh_id / h, head = bh_id % h, kv_head = head / (h / kv);
+    global const bf *q_ptr = q + ((batch * t + q_row) * h + head) * d;
+    uint max_k = causal ? (q_row + 1) : t;
+    float m_i = -INFINITY, l_i = 0.f;
+    for (uint kr = 0; kr < max_k; ++kr) {
+        if (has_mask && mask[(batch * t + q_row) * t + kr] == 0) continue;
+        global const bf *k_ptr = k + ((batch * t + kr) * kv + kv_head) * d;
+        float dot = 0.f;
+        for (uint c = lane; c < d; c += 16) dot = fma(wide(q_ptr[c]), wide(k_ptr[c]), dot);
+        float sval = sub_group_reduce_add(dot) * scale;
+        float m_new = fmax(m_i, sval);
+        float alpha = m_i == -INFINITY ? 0.f : exp(m_i - m_new);
+        float p = exp(sval - m_new);
+        l_i = l_i * alpha + p;
+        m_i = m_new;
+    }
+    float row_lse = l_i > 0.f ? (m_i + log(l_i)) : -INFINITY;
+    if (lane == 0) lse[bh_id * t + q_row] = row_lse;
+    global bf *o_ptr = out + ((batch * t + q_row) * h + head) * d;
+    for (uint c = lane; c < d; c += 16) {
+        float acc = 0.f;
+        if (l_i > 0.f) {
+            for (uint kr = 0; kr < max_k; ++kr) {
+                if (has_mask && mask[(batch * t + q_row) * t + kr] == 0) continue;
+                global const bf *k_ptr = k + ((batch * t + kr) * kv + kv_head) * d;
+                float dot = 0.f;
+                for (uint j = 0; j < d; ++j) dot = fma(wide(q_ptr[j]), wide(k_ptr[j]), dot);
+                float p = exp(dot * scale - row_lse);
+                acc = fma(bfround(p), wide(v[((batch * t + kr) * kv + kv_head) * d + c]), acc);
+            }
+        }
+        o_ptr[c] = pack(acc);
+    }
+}
+
+SIMD kernel void flash_attn_bwd_dq_general(
+    global const bf *q, global const bf *k, global const bf *v, global const bf *dout,
+    global const uchar *mask, global const float *lse, global const float *dsum,
+    global bf *dq, uint t, uint d, uint h, uint kv, float scale, uint causal, uint has_mask) {
+    uint q_row = get_group_id(0), bh_id = get_group_id(1), lane = L;
+    if (q_row >= t) return;
+    uint batch = bh_id / h, head = bh_id % h, kv_head = head / (h / kv);
+    global const bf *q_ptr = q + ((batch * t + q_row) * h + head) * d;
+    global const bf *do_ptr = dout + ((batch * t + q_row) * h + head) * d;
+    float row_lse = lse[bh_id * t + q_row], row_dsum = dsum[bh_id * t + q_row];
+    uint max_k = causal ? (q_row + 1) : t;
+    for (uint c = lane; c < d; c += 16) {
+        float acc = 0.f;
+        if (row_lse > -1.e30f) {
+            for (uint kr = 0; kr < max_k; ++kr) {
+                if (has_mask && mask[(batch * t + q_row) * t + kr] == 0) continue;
+                global const bf *k_ptr = k + ((batch * t + kr) * kv + kv_head) * d;
+                global const bf *v_ptr = v + ((batch * t + kr) * kv + kv_head) * d;
+                float dot = 0.f, dp = 0.f;
+                for (uint j = 0; j < d; ++j) {
+                    dot = fma(wide(q_ptr[j]), wide(k_ptr[j]), dot);
+                    dp = fma(wide(do_ptr[j]), wide(v_ptr[j]), dp);
+                }
+                float p = exp(dot * scale - row_lse);
+                float ds = bfround(p * (dp - row_dsum) * scale);
+                acc = fma(ds, wide(k_ptr[c]), acc);
+            }
+        }
+        dq[((batch * t + q_row) * h + head) * d + c] = pack(acc);
+    }
+}
+
+SIMD kernel void flash_attn_bwd_dkv_general(
+    global const bf *q, global const bf *k, global const bf *v, global const bf *dout,
+    global const uchar *mask, global const float *lse, global const float *dsum,
+    global bf *dk, global bf *dv, uint t, uint d, uint h, uint kv,
+    float scale, uint causal, uint has_mask, uint write_dk, uint write_dv) {
+    uint k_row = get_group_id(0), bkv = get_group_id(1), lane = L;
+    if (k_row >= t) return;
+    uint batch = bkv / kv, kv_head = bkv % kv, rep = h / kv;
+    global const bf *k_ptr = k + ((batch * t + k_row) * kv + kv_head) * d;
+    global const bf *v_ptr = v + ((batch * t + k_row) * kv + kv_head) * d;
+    uint q_start = causal ? k_row : 0;
+    for (uint c = lane; c < d; c += 16) {
+        float dk_s = 0.f, dv_s = 0.f;
+        for (uint rh = 0; rh < rep; ++rh) {
+            uint head = kv_head * rep + rh, bh_id = batch * h + head;
+            for (uint qr = q_start; qr < t; ++qr) {
+                if (has_mask && mask[(batch * t + qr) * t + k_row] == 0) continue;
+                float row_lse = lse[bh_id * t + qr];
+                if (row_lse <= -1.e30f) continue;
+                float row_dsum = dsum[bh_id * t + qr];
+                global const bf *q_ptr = q + ((batch * t + qr) * h + head) * d;
+                global const bf *do_ptr = dout + ((batch * t + qr) * h + head) * d;
+                float dot = 0.f, dp = 0.f;
+                for (uint j = 0; j < d; ++j) {
+                    dot = fma(wide(q_ptr[j]), wide(k_ptr[j]), dot);
+                    dp = fma(wide(do_ptr[j]), wide(v_ptr[j]), dp);
+                }
+                float p = exp(dot * scale - row_lse);
+                float ds = bfround(p * (dp - row_dsum) * scale);
+                if (write_dv) dv_s = fma(bfround(p), wide(do_ptr[c]), dv_s);
+                if (write_dk) dk_s = fma(ds, wide(q_ptr[c]), dk_s);
+            }
+        }
+        uint base = ((batch * t + k_row) * kv + kv_head) * d + c;
+        if (write_dk) dk[base] = pack(dk_s);
+        if (write_dv) dv[base] = pack(dv_s);
+    }
+}

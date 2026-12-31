@@ -20,8 +20,17 @@ void Ops::ordered_impl(Op op,int m,int k,int n,const float* a,const float* b,flo
     // regular batched matrix, with no atomics or cross-batch reductions.
     int parts=1;
     if(op==Op::TN && k==4096 && m*n==64*256 && batch==1)parts=16;
-    if(op==Op::TN && k==512 && m*n==64*512 && batch==8)parts=2;
-    if(op==Op::NN && k==256 && m==256 && n==128 && batch==4)parts=2;
+    else if(op==Op::TN && k==512 && m*n==64*512 && batch==8)parts=2;
+    else if(op==Op::NN && k==256 && m==256 && n==128 && batch==4)parts=2;
+    else if(!causal && k>=128) {
+        int cores=int(graph.device().xe_cores());
+        int groups=batch*(m/32)*(n/16);
+        if(groups>0 && groups<cores && (op==Op::TN || (op==Op::NN && (batch*m*k)%128==0)) && (batch*m*n)%128==0) {
+            for(int cand:{16,8,4,2}) {
+                if(k%(cand*32)==0 && k/cand>=64 && groups*(cand/2)<=cores) {parts=cand;break;}
+            }
+        }
+    }
     if(parts>1 && !causal) {
         auto& d=graph.device();
         auto tmp=graph.temporary<float>(31,size_t(batch)*parts*m*n);
@@ -70,14 +79,99 @@ Tensor& Tape::view(Tensor& x,int columns) {
     return tensors.emplace_back(Tensor{x.size()/columns,columns,x.data,x.grad,x.requires_grad,this});
 }
 
+Tensor& Tape::flash_attention(Tensor& q,Tensor& k,Tensor& v,int t,int d,bool causal,const uint8_t* mask) {
+    check(q);check(k);check(v);
+    if(!device.loaded("attention")) {
+        const char* dir=std::getenv("AXEL_MODULE_DIR");
+        device.load_file("attention",dir?std::string(dir)+"/attention.bin":"build/attention.bin");
+    }
+    if(t<1 || d<1 || q.cols%d || q.rows%t || k.rows!=q.rows || v.rows!=q.rows ||
+       v.cols!=k.cols || k.cols%d || q.cols%k.cols)
+        throw std::invalid_argument("Invalid flash attention geometry");
+    int h=q.cols/d,kv=k.cols/d,batch=q.rows/t,bh=batch*h;
+    float scale=float(1./std::sqrt(double(d)));
+    bool need_grad=!options.eval_only && (q.requires_grad||k.requires_grad||v.requires_grad);
+    auto& y=output(q.rows,q.cols,need_grad);
+    auto lse=saved_array<float>(size_t(bh)*t);
+    const uint8_t* mask_arg=mask?mask:reinterpret_cast<const uint8_t*>(q.data);
+    uint32_t has_mask=mask!=nullptr?1u:0u;
+    uint32_t is_causal=causal?1u:0u;
+    bool fast128=(d%16==0 && d<=128);
+    bool fast256=(d%16==0 && d>128 && d<=256);
+    if(fast128 || fast256) {
+        const char* fname=fast128?"flash_attn_fwd128":"flash_attn_fwd256";
+        graph.emit(device.kernel("attention",fname,64),{divup(uint32_t(t),32u),uint32_t(bh)},
+                   q.data,k.data,v.data,mask_arg,y.data,lse,
+                   uint32_t(t),uint32_t(d),uint32_t(h),uint32_t(kv),scale,is_causal,has_mask);
+    } else {
+        graph.emit(device.kernel("attention","flash_attn_fwd_general",16),{uint32_t(t),uint32_t(bh)},
+                   q.data,k.data,v.data,mask_arg,y.data,lse,
+                   uint32_t(t),uint32_t(d),uint32_t(h),uint32_t(kv),scale,is_causal,has_mask);
+    }
+    if(need_grad) {
+        vjp.emplace_back([=,&q,&k,&v,&y] {
+            if(!y.requires_grad || !written.count(y.grad))return;
+            auto dsum=graph.temporary<float>(55,size_t(bh)*t);
+            graph.emit(device.kernel("attention","flash_bwd_prep",64),
+                       {divup(uint32_t(q.rows*h*16),64u)},
+                       y.data,y.grad,dsum,uint32_t(q.rows),uint32_t(t),uint32_t(h),uint32_t(d));
+            if(q.requires_grad) {
+                auto dq=destination(q);
+                if(fast128 || fast256) {
+                    const char* qname=fast128?"flash_attn_bwd_dq128":"flash_attn_bwd_dq256";
+                    graph.emit(device.kernel("attention",qname,64),{divup(uint32_t(t),32u),uint32_t(bh)},
+                               q.data,k.data,v.data,y.grad,mask_arg,lse,dsum,dq,
+                               uint32_t(t),uint32_t(d),uint32_t(h),uint32_t(kv),scale,is_causal,has_mask);
+                } else {
+                    graph.emit(device.kernel("attention","flash_attn_bwd_dq_general",16),
+                               {uint32_t(t),uint32_t(bh)},
+                               q.data,k.data,v.data,y.grad,mask_arg,lse,dsum,dq,
+                               uint32_t(t),uint32_t(d),uint32_t(h),uint32_t(kv),scale,is_causal,has_mask);
+                }
+                receive(q,dq);
+            }
+            if(k.requires_grad || v.requires_grad) {
+                auto dk=k.requires_grad?destination(k):y.grad;
+                auto dv=v.requires_grad?destination(v):y.grad;
+                uint32_t wk=k.requires_grad?1u:0u, wv=v.requires_grad?1u:0u;
+                if(fast128 || fast256) {
+                    const char* kvname=fast128?"flash_attn_bwd_dkv128":"flash_attn_bwd_dkv256";
+                    graph.emit(device.kernel("attention",kvname,64),
+                               {divup(uint32_t(t),32u),uint32_t(batch*kv)},
+                               q.data,k.data,v.data,y.grad,mask_arg,lse,dsum,dk,dv,
+                               uint32_t(t),uint32_t(d),uint32_t(h),uint32_t(kv),scale,is_causal,has_mask,wk,wv);
+                } else {
+                    graph.emit(device.kernel("attention","flash_attn_bwd_dkv_general",16),
+                               {uint32_t(t),uint32_t(batch*kv)},
+                               q.data,k.data,v.data,y.grad,mask_arg,lse,dsum,dk,dv,
+                               uint32_t(t),uint32_t(d),uint32_t(h),uint32_t(kv),scale,is_causal,has_mask,wk,wv);
+                }
+                if(k.requires_grad)receive(k,dk);
+                if(v.requires_grad)receive(v,dv);
+            }
+        });
+    }
+    return y;
+}
+
 Tensor& Tape::attention(Tensor& q,Tensor& k,Tensor& v,const uint8_t* mask,int t,int d) {
     check(q);check(k);check(v);
-    if(!mask || !device.loaded("attention") || t<256 || t>2048 || (t&(t-1)) ||
-       d<32 || d>8192 || d%32 || q.cols%d || q.rows%t || k.rows!=q.rows ||
-       v.rows!=q.rows || v.cols!=k.cols || k.cols%d || q.cols%k.cols ||
-       int64_t(q.rows)*t*(q.cols/d)>INT32_MAX/2)
-        throw std::invalid_argument("Invalid grouped attention geometry, mask or module");
+    if(t<1 || d<1 || q.cols%d || q.rows%t || k.rows!=q.rows ||
+       v.rows!=q.rows || v.cols!=k.cols || k.cols%d || q.cols%k.cols)
+        throw std::invalid_argument("Invalid grouped attention geometry");
+    if(!device.loaded("attention")) {
+        const char* dir=std::getenv("AXEL_MODULE_DIR");
+        device.load_file("attention",dir?std::string(dir)+"/attention.bin":"build/attention.bin");
+    }
+    auto it=mask?causal_masks.find(mask):causal_masks.end();
+    bool causal=it!=causal_masks.end() && it->second==std::make_pair(t,q.rows);
     int h=q.cols/d,kv=k.cols/d,rep=h/kv,bh=q.rows/t*h,n=q.size();
+    // Automatically route maskless attention, 4k+ long sequences, non-power-of-two lengths,
+    // or unaligned head widths through O(T)-memory BF16 XMX FlashAttention.
+    if(!mask || t<256 || t>2048 || (t&(t-1)) || d<32 || d>8192 || d%32 ||
+       n%1024 || (n/rep)%1024 || int64_t(q.rows)*t*h>INT32_MAX/2) {
+        return flash_attention(q,k,v,t,d,!mask?true:causal,mask);
+    }
     float scale=float(std::sqrt(1./std::sqrt(double(d))));
     auto& y=output(q.rows,q.cols,q.requires_grad||k.requires_grad||v.requires_grad);
     auto expand=[this,n,h,d,t](const BF16* src,float* dst,int count,float gain) {
@@ -88,12 +182,10 @@ Tensor& Tape::attention(Tensor& q,Tensor& k,Tensor& v,const uint8_t* mask,int t,
         graph.emit(device.kernel("attention",transpose?"reduce_heads":"reduce_heads8",128),{uint32_t(n/count/(transpose?128:1024))},
                    src,dst,t,d,h/count,count,gain,transpose);
     };
-    auto a=device.array<float>(n),b=device.array<float>(n),c=device.array<float>(n);
-    auto p=device.array<float>(size_t(bh)*t*t);
+    auto a=saved_array<float>(n),b=saved_array<float>(n),c=saved_array<float>(n);
+    auto p=saved_array<float>(size_t(bh)*t*t);
     auto out=graph.temporary<float>(26,n);
     expand(q.data,a,1,scale);expand(k.data,b,rep,scale);expand(v.data,c,rep,1.f);
-    auto it=causal_masks.find(mask);
-    bool causal=it!=causal_masks.end() && it->second==std::make_pair(t,q.rows);
     // Keep each temporary score region small enough for local reuse.
     // A tile must not cross into a different batch's mask.
     int tile=std::max(1,(8<<20)/(4*t*t));
@@ -187,7 +279,7 @@ Tensor& Tape::rotary(Tensor& x,int seq,int width,int r,float base,int stride) {
     if(width<=0 || x.cols%width || r<2 || r>width || r%2 || !(base>=1.f) ||
        !std::isfinite(base) || seq<=0 || x.rows%seq || stride<1 || seq>INT32_MAX/stride)
         throw std::invalid_argument("Invalid rotary geometry");
-    auto table=device.array<BF16>(size_t(seq)*r);
+    auto table=owned_array<BF16>(size_t(seq)*r);
     std::vector<BF16> phase(size_t(seq)*r);
     for(int j=0;j<r/2;j++) {
         float f=1.f/float(std::pow(double(base),double(2*j)/r));
@@ -252,8 +344,8 @@ std::pair<const uint8_t*,const float*> Tape::index_mask(Tensor& q,Tensor& k,Tens
         Grid grid{uint32_t(cols/16),uint32_t(t/8),uint32_t(batch*heads)};
         dispatch("head_products",16,grid,a.data,b.data,out,t,cols,heads,keys,width,factor);
     };
-    auto mask=device.array<uint8_t>(rows*t);
-    auto target=device.array<float>(groups),logp=device.array<float>(groups);
+    auto mask=saved_array<uint8_t>(rows*t);
+    auto target=saved_array<float>(groups),logp=saved_array<float>(groups);
     if(f==4) {
         auto scores=graph.temporary<BF16>(28,size_t(rows)*t*h);
         if(d<=256 && q.cols<=16384) {
@@ -279,15 +371,15 @@ std::pair<const uint8_t*,const float*> Tape::index_mask(Tensor& q,Tensor& k,Tens
     auto votes=graph.temporary<float>(29,size_t(groups)*ih);
     products(iq,ik,votes,g,ih,1,w,1.f);
     dispatch("choose_groups",g,{uint32_t(rows)},votes,mask,t,ih,f,budget/f);
-    auto dots=device.array<float>(size_t(groups)*ih);
-    auto a=device.array<float>(iq.size()),b=device.array<float>(ik.size());
+    auto dots=saved_array<float>(size_t(groups)*ih);
+    auto a=saved_array<float>(iq.size()),b=saved_array<float>(ik.size());
     dispatch("index_widen",128,{uint32_t(iq.size()/128)},iq.data,a);
     dispatch("index_widen",128,{uint32_t(ik.size()/128)},ik.data,b);
     ops.ordered(Op::NT,t*ih,w,g,a,b,dots,batch);
     dispatch("index_logits",128,{uint32_t(groups/128)},dots,logp,t,ih,f,scale);
     dispatch("index_log_prob",32,{uint32_t(rows)},logp,g);
     auto loss_rows=graph.temporary<float>(30,valid);
-    auto divergence=device.array<float>(1);
+    auto divergence=owned_array<float>(1);
     dispatch("index_loss",32,{uint32_t(rows)},target,logp,loss_rows,t,f);
     ops.dispatch("mean_loss",1024,{1},loss_rows,divergence,valid,valid);
     auxiliary.push_back(divergence);

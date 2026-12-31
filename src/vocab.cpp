@@ -1,21 +1,32 @@
 #include <axel/train.hpp>
 #include <climits>
+#include <cstdlib>
 
 std::vector<uint8_t> generate_forge(int*);
 
 namespace axel {
 void Ops::token_loss(int rows,int cols,const BF16* logits,const int32_t* target,BF16* grad,float* scalar) {
-    if(rows<=0 || cols<23*8192 || cols%8 || int64_t(rows)*cols>INT32_MAX)
-        throw std::invalid_argument("Expected wide vocabulary logits and complete BF16 vectors");
+    if(rows<=0 || cols<=0 || int64_t(rows)*cols>INT32_MAX)
+        throw std::invalid_argument("Invalid vocabulary logits dimensions");
     Device& device=graph.device();
-    if(!device.loaded("vocab"))throw std::logic_error("Load the vocab module before recording token_loss");
-    auto losses=device.array<float>(rows);
-    float weight=widen(round_bf(-1.f/rows));
-    // Each retained or shared strip covers 1024 vectors of eight values.
-    auto name=cols>=27*8192?"arc_row_wide":"arc_row_small";
-    graph.emit(device.kernel("vocab",name,1024),{uint32_t(rows)},
-               logits,losses,cols,target,weight,uint32_t(0),grad);
-    dispatch("token_mean",64,{1},losses,scalar,rows);
+    if(!device.loaded("vocab")) {
+        const char* dir=std::getenv("AXEL_MODULE_DIR");
+        device.load_file("vocab",dir?std::string(dir)+"/vocab.bin":"build/vocab.bin");
+    }
+    auto losses=graph.temporary<float>(57,rows);
+    auto valid_info=graph.temporary<float>(58,2);
+    dispatch("count_valid_labels",256,{1},target,valid_info,uint32_t(rows),uint32_t(cols),1u);
+    uint32_t write_grad=grad!=nullptr?1u:0u;
+    BF16* grad_arg=grad?grad:const_cast<BF16*>(logits);
+    if(cols>=23*8192 && cols%8==0) {
+        auto name=cols>=27*8192?"arc_row_wide_masked":"arc_row_small_masked";
+        graph.emit(device.kernel("vocab",name,1024),{uint32_t(rows)},
+                   logits,losses,cols,target,valid_info,uint32_t(0),grad_arg,write_grad);
+    } else {
+        graph.emit(device.kernel("vocab","arc_row_general",1024),{uint32_t(rows)},
+                   logits,losses,cols,target,valid_info,grad_arg,write_grad);
+    }
+    dispatch("token_mean_masked",64,{1},losses,valid_info,scalar,uint32_t(rows));
 }
 
 // Assign the ordered reduction to 32 streams. A tile contains K/64 blocks
@@ -44,6 +55,7 @@ bool Ops::segmented(int m,int k,int n,const BF16* a,const BF16* b,BF16* out) {
     if(!dev.loaded(key))dev.load(key,generate_forge(cfg));
     auto fn=dev.kernel(key,"arc_stream_k",16*wm*wn);
     auto current=dev.array<float>(m*n),saved=dev.array<float>(m*n);
+    graph.adopt(current);graph.adopt(saved);
     graph.clear(current,4ull*m*n);
     graph.clear(saved,4ull*m*n);
     Grid grid{uint32_t(n/(wn*c)),uint32_t(m/(wm*r))};
@@ -69,6 +81,7 @@ bool Ops::segmented(int m,int k,int n,const BF16* a,const BF16* b,BF16* out) {
             rec[4]=std::max(0,end-last);
         }
         auto table=dev.array<uint32_t>(records.size());
+        graph.adopt(table);
         dev.transfer(table,records.data(),records.size()*4);
         graph.emit(fn,grid,a+base,b+size_t(base)*n,current,table,saved);
     }

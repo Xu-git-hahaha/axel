@@ -49,6 +49,16 @@ DeltaBlock::DeltaBlock(Device& device,DeltaLayout dim,const BF16* retained)
     scores=device.array<BF16>(rows*64);
     adjoint_scores=device.array<BF16>(rows*64);
 }
+DeltaBlock::~DeltaBlock() {
+    if(!owner)return;
+    for(void* p:{static_cast<void*>(q),static_cast<void*>(k),static_cast<void*>(v),
+                 static_cast<void*>(iq),static_cast<void*>(ik),static_cast<void*>(prefix),
+                 static_cast<void*>(w),static_cast<void*>(scaled_keys),static_cast<void*>(history),
+                 static_cast<void*>(inverse),static_cast<void*>(adjusted),static_cast<void*>(scores),
+                 static_cast<void*>(adjoint_scores)}) {
+        if(p)owner->free(p);
+    }
+}
 
 void DeltaBlock::forward(Graph& graph,const BF16* qkv,const BF16* beta,const float* log_gate,BF16* out) {
     auto& dev=graph.device();

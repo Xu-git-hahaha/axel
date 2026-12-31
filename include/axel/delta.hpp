@@ -19,6 +19,9 @@ struct DeltaBlock {
     // Standalone callers can omit the pointer to keep a private value copy.
     const BF16* saved_qkv;
     explicit DeltaBlock(Device& device,DeltaLayout dimensions,const BF16* retained=nullptr);
+    DeltaBlock(const DeltaBlock&)=delete;
+    DeltaBlock& operator=(const DeltaBlock&)=delete;
+    ~DeltaBlock();
     void backward(Graph& graph,const BF16* beta,const BF16* dy,BF16* dqkv,BF16* dbeta,float* dgate);
     void forward(Graph& graph,const BF16* qkv,const BF16* beta,const float* log_gate,BF16* output);
 };

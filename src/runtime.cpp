@@ -6,6 +6,14 @@
 #include <cstdlib>
 
 namespace axel {
+namespace {
+size_t round_bucket(size_t bytes) {
+    if(bytes<=4096)return (bytes+255)&~size_t(255);
+    size_t step=4096;
+    while(step<(bytes>>3) && step<(size_t(1)<<24))step<<=1;
+    return (bytes+step-1)&~(step-1);
+}
+}
 void check(ze_result_t r,const char* where) {
     if (r!=ZE_RESULT_SUCCESS) {
         std::ostringstream msg;
@@ -14,7 +22,12 @@ void check(ze_result_t r,const char* where) {
     }
 }
 
-Device::Device() {
+Device::Device() { init_device(-1); }
+Device::Device(int index) {
+    if(index<0)throw std::invalid_argument("Negative device index");
+    init_device(index);
+}
+void Device::init_device(int index) {
     try {
         properties.stype=ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2;
         AXEL_ZE(zeInit(ZE_INIT_FLAG_GPU_ONLY));
@@ -22,20 +35,36 @@ Device::Device() {
         AXEL_ZE(zeDriverGet(&n,nullptr));
         std::vector<ze_driver_handle_t> drivers(n);
         AXEL_ZE(zeDriverGet(&n,drivers.data()));
-        ze_driver_handle_t chosen{};
+        ze_driver_handle_t chosen{},fallback_driver{};
+        ze_device_handle_t fallback_gpu{};
+        ze_device_properties_t fallback_props{};
+        int seen=0;
         for(auto d:drivers) {
             uint32_t count=0;
             AXEL_ZE(zeDeviceGet(d,&count,nullptr));
             std::vector<ze_device_handle_t> devices(count);
             AXEL_ZE(zeDeviceGet(d,&count,devices.data()));
             for(auto device:devices) {
-                AXEL_ZE(zeDeviceGetProperties(device,&properties));
-                if(properties.type==ZE_DEVICE_TYPE_GPU && properties.vendorId==0x8086 &&
-                   properties.deviceId==0xe223) {
-                    gpu=device;chosen=d;break;
+                ze_device_properties_t cand{};
+                cand.stype=ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2;
+                AXEL_ZE(zeDeviceGetProperties(device,&cand));
+                if(cand.type!=ZE_DEVICE_TYPE_GPU || cand.vendorId!=0x8086)continue;
+                if(index>=0) {
+                    if(seen==index){gpu=device;chosen=d;properties=cand;break;}
+                    ++seen;
+                    continue;
+                }
+                if(cand.deviceId==0xe223) {
+                    gpu=device;chosen=d;properties=cand;break;
+                }
+                if(!fallback_gpu) {
+                    fallback_gpu=device;fallback_driver=d;fallback_props=cand;
                 }
             }
             if(gpu)break;
+        }
+        if(!gpu && index<0 && fallback_gpu) {
+            gpu=fallback_gpu;chosen=fallback_driver;properties=fallback_props;
         }
         if(!gpu)throw std::runtime_error("Axel Xe2 requires an Intel Arc Pro B70 (0xe223)");
         ze_context_desc_t ctx{};
@@ -58,17 +87,59 @@ Device::Device() {
         AXEL_ZE(zeCommandListCreateImmediate(context,gpu,&q,&copy));
     } catch (...) {release();throw;}
 }
+void Device::trim_cache() noexcept {
+    if(queue)zeCommandQueueSynchronize(queue,UINT64_MAX);
+    for(auto& pool:device_cache) {
+        for(auto& [sz,ptr]:pool) {
+            allocations.erase(ptr);
+            zeMemFree(context,ptr);
+        }
+        pool.clear();
+    }
+    for(auto& [sz,ptr]:host_cache) {
+        allocations.erase(ptr);
+        zeMemFree(context,ptr);
+    }
+    host_cache.clear();
+    cached_bytes_=0;
+}
+void Device::free(void* ptr) noexcept {
+    if(!ptr)return;
+    auto it=allocations.find(ptr);
+    if(it==allocations.end())return;
+    const auto info=it->second;
+    if(active_bytes_>=info.bytes)active_bytes_-=info.bytes;
+    cached_bytes_+=info.bytes;
+    if(info.host)host_cache.emplace(info.bytes,ptr);
+    else device_cache[info.packed?1:0].emplace(info.bytes,ptr);
+}
 void Device::release() noexcept {
     if(queue)zeCommandQueueSynchronize(queue,UINT64_MAX);
     if(copy)zeCommandListDestroy(copy);
     for(auto& e:kernels)zeKernelDestroy(e.second.handle);
     for(auto& e:modules)zeModuleDestroy(e.second);
-    for(auto p:allocations)zeMemFree(context,p);
+    device_cache[0].clear();
+    device_cache[1].clear();
+    host_cache.clear();
+    for(auto& [p,info]:allocations)zeMemFree(context,p);
+    allocations.clear();
+    active_bytes_=cached_bytes_=0;
     if(queue)zeCommandQueueDestroy(queue);
     if(context)zeContextDestroy(context);
 }
 void* Device::alloc(size_t bytes,bool packed) {
     if(!bytes)throw std::invalid_argument("Empty device allocation");
+    size_t req=round_bucket(bytes);
+    auto& pool=device_cache[packed?1:0];
+    auto it=pool.lower_bound(bytes);
+    if(it!=pool.end() && it->first<=std::max(req*2,bytes+65536)) {
+        void* p=it->second;
+        size_t blk=it->first;
+        pool.erase(it);
+        cached_bytes_-=blk;
+        active_bytes_+=blk;
+        return p;
+    }
     ze_device_mem_alloc_desc_t desc{};
     desc.stype=ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC;
     ze_relaxed_allocation_limits_exp_desc_t large{};
@@ -80,20 +151,42 @@ void* Device::alloc(size_t bytes,bool packed) {
     raw.stype=ZE_STRUCTURE_TYPE_MEMORY_COMPRESSION_HINTS_EXT_DESC;
     raw.flags=ZE_MEMORY_COMPRESSION_HINTS_EXT_FLAG_UNCOMPRESSED;
     if(packed)desc.pNext=&raw;
-    if(bytes>properties.maxMemAllocSize){large.pNext=desc.pNext;desc.pNext=&large;}
+    if(req>properties.maxMemAllocSize){large.pNext=desc.pNext;desc.pNext=&large;}
     void* p{};
-    auto status=zeMemAllocDevice(context,&desc,bytes,256,gpu,&p);
-    if(status!=ZE_RESULT_SUCCESS && packed)return alloc(bytes);
+    auto status=zeMemAllocDevice(context,&desc,req,256,gpu,&p);
+    if(status!=ZE_RESULT_SUCCESS && cached_bytes_>0) {
+        trim_cache();
+        status=zeMemAllocDevice(context,&desc,req,256,gpu,&p);
+    }
+    if(status!=ZE_RESULT_SUCCESS && packed)return alloc(bytes,false);
     AXEL_ZE(status);
-    allocations.push_back(p);
+    allocations.emplace(p,Allocation{req,packed,false});
+    active_bytes_+=req;
     return p;
 }
 void* Device::alloc_host(size_t bytes) {
+    if(!bytes)throw std::invalid_argument("Empty host allocation");
+    size_t req=round_bucket(bytes);
+    auto it=host_cache.lower_bound(bytes);
+    if(it!=host_cache.end() && it->first<=std::max(req*2,bytes+65536)) {
+        void* p=it->second;
+        size_t blk=it->first;
+        host_cache.erase(it);
+        cached_bytes_-=blk;
+        active_bytes_+=blk;
+        return p;
+    }
     ze_host_mem_alloc_desc_t desc{};
     desc.stype=ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC;
     void* p{};
-    AXEL_ZE(zeMemAllocHost(context,&desc,bytes,256,&p));
-    allocations.push_back(p);
+    auto status=zeMemAllocHost(context,&desc,req,256,&p);
+    if(status!=ZE_RESULT_SUCCESS && cached_bytes_>0) {
+        trim_cache();
+        status=zeMemAllocHost(context,&desc,req,256,&p);
+    }
+    AXEL_ZE(status);
+    allocations.emplace(p,Allocation{req,false,true});
+    active_bytes_+=req;
     return p;
 }
 void Device::transfer(void* dst,const void* src,size_t bytes) {
@@ -142,7 +235,8 @@ Kernel Device::kernel(const std::string& key,const std::string& name,uint32_t th
     check(zeKernelCreate(modules.at(key),&desc,&k.handle),("zeKernelCreate "+id).c_str());
     // These kernels dereference device addresses from a table at run time.
     if(name=="squares" || name=="adam_vectors" || name=="update_fp32" || name=="panel_adam" ||
-       name=="arc_matrix_step" || name=="arc_group_tn" || name=="arc_group_norm")
+       name=="arc_matrix_step" || name=="arc_group_tn" || name=="arc_group_norm" ||
+       name=="accum_grads" || name=="finalize_accum_grads")
         AXEL_ZE(zeKernelSetIndirectAccess(k.handle,ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE));
     kernels.emplace(id,k);
     AXEL_ZE(zeKernelSetGroupSize(k.handle,threads,1,1));
@@ -168,6 +262,10 @@ Graph::~Graph() {
         zeCommandQueueSynchronize(dev.queue,UINT64_MAX);
         zeCommandListDestroy(commands);
     }
+    if(timestamps)dev.free(timestamps);
+    for(auto& [slot,p]:scratch)if(p.first)dev.free(p.first);
+    for(void* p:retired_scratch)dev.free(p);
+    for(void* p:adopted)dev.free(p);
 }
 void Graph::stamp(const char* name) {
     if(labels.size()>=65536)throw std::length_error("Graph timestamp capacity exceeded");

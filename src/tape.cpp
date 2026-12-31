@@ -1,5 +1,7 @@
 #include <axel/tape.hpp>
+#include <algorithm>
 #include <climits>
+#include <cstdlib>
 
 std::vector<uint8_t> generate_forge(int*);
 std::vector<uint8_t> generate_tn(int*);
@@ -7,39 +9,93 @@ std::vector<uint8_t> generate_residual(int,int);
 std::vector<uint8_t> generate_fold(int,int,int,int,int);
 namespace axel {
 int reduction_planes(Op,int,int,int,int);
+
 Tape::Tape(Device& device,Options options)
-    :device(device),graph(device),ops(graph),options(options),
-     optimizer(device,options),loss(device.array<float>(1)) {}
+    :device(device),graph(device),ops(graph,options.autotune),options(options),
+     optimizer(device,options),loss(nullptr) {
+    if(!device.loaded("core")) {
+        const char* dir=std::getenv("AXEL_MODULE_DIR");
+        device.load_file("core",dir?std::string(dir)+"/core.bin":"build/core.bin");
+    }
+    loss=owned_array<float>(1);
+}
+
+Tape::~Tape() {
+    device.sync();
+    accum_graph_.reset();
+    apply_graph_.reset();
+    for(void* p:owned_buffers)device.free(p);
+}
+
+void* Tape::workspace_bytes(size_t bytes) {
+    if(!bytes)throw std::invalid_argument("Empty workspace allocation");
+    if(ckpt_mode_==CheckpointMode::None) {
+        void* p=device.alloc(bytes);
+        owned_buffers.push_back(p);
+        return p;
+    }
+    if(ckpt_mode_==CheckpointMode::RecomputeBackward && ckpt_replay_ && ckpt_cursor_<ckpt_replay_->size()) {
+        return (*ckpt_replay_)[ckpt_cursor_++];
+    }
+    if(ckpt_cursor_>=ckpt_slots_.size()) {
+        void* p=device.alloc(bytes);
+        owned_buffers.push_back(p);
+        ckpt_slots_.emplace_back(p,bytes);
+    } else if(ckpt_slots_[ckpt_cursor_].second<bytes) {
+        void* p=device.alloc(bytes);
+        owned_buffers.push_back(p);
+        ckpt_slots_[ckpt_cursor_]={p,bytes};
+    }
+    void* ptr=ckpt_slots_[ckpt_cursor_++].first;
+    if(ckpt_mode_==CheckpointMode::ForwardCapture && ckpt_capture_)ckpt_capture_->push_back(ptr);
+    return ptr;
+}
+
 void Tape::check(const Tensor& x) const {
     if(x.tape!=this)throw std::invalid_argument("Operand from a different tape");
-    if(ready)throw std::logic_error("Training graph already recorded");
+    if(ready || forward_ready)throw std::logic_error("Training graph already recorded");
 }
+
 Tensor& Tape::output(int rows,int cols,bool trainable) {
-    if(ready || rows<1 || cols<1 || rows>INT32_MAX/cols)
+    if(ready || forward_ready || rows<1 || cols<1 || rows>INT32_MAX/cols)
         throw std::invalid_argument("Invalid tensor shape or graph state");
+    bool grad_needed=trainable && !options.eval_only;
     int n=rows*cols;
-    return tensors.emplace_back(Tensor{rows,cols,device.array<BF16>(n),
-        trainable?device.array<BF16>(n):nullptr,trainable,this});
+    BF16* d=saved_array<BF16>(n);
+    BF16* g=grad_needed?saved_array<BF16>(n):nullptr;
+    return tensors.emplace_back(Tensor{rows,cols,d,g,grad_needed,this});
 }
+
 Tensor& Tape::input(int rows,int cols,bool track_grad) {
-    auto& x=output(rows,cols,track_grad);
+    if(ckpt_mode_!=CheckpointMode::None)
+        throw std::logic_error("Create graph inputs outside checkpoint()");
+    auto& x=output(rows,cols,track_grad && !options.eval_only);
     inputs.insert(&x);
     return x;
 }
+
 Tensor& Tape::parameter(int rows,int cols,const float* initial,Kind kind) {
+    if(ckpt_mode_!=CheckpointMode::None)
+        throw std::logic_error("Register parameters outside checkpoint()");
     if(kind==Kind::Vector)throw std::invalid_argument("Expected a matrix");
     auto& p=optimizer.add(kind,rows,cols,initial);
-    return tensors.emplace_back(Tensor{rows,cols,p.weight,static_cast<BF16*>(p.grad),true,this});
+    bool grad_needed=!options.eval_only;
+    return tensors.emplace_back(Tensor{rows,cols,p.weight,static_cast<BF16*>(p.grad),grad_needed,this});
 }
+
 Parameter& Tape::scale(int cols,const float* initial) {
+    if(ckpt_mode_!=CheckpointMode::None)
+        throw std::logic_error("Register parameters outside checkpoint()");
     return optimizer.add(Kind::Vector,1,cols,initial);
 }
+
 void Tape::check_scale(const Parameter& weight,int size) const {
     const auto& params=optimizer.parameters();
     if(!weight.vector() || weight.size()!=size ||
        std::none_of(params.begin(),params.end(),[&](const auto& p){return &p==&weight;}))
         throw std::invalid_argument("Invalid scale or parameter from a different tape");
 }
+
 Tensor& Tape::rms(Tensor& x,Parameter& weight,int group,float eps,float offset,int heads,int sequence) {
     check(x);
     int h=x.cols,g=group?group:h;
@@ -47,9 +103,9 @@ Tensor& Tape::rms(Tensor& x,Parameter& weight,int group,float eps,float offset,i
         throw std::invalid_argument("Invalid head-major RMS reduction");
     check_scale(weight,h);
     if(g<1 || h%g || !(eps>0.f))throw std::invalid_argument("Invalid RMSNorm parameters");
-    auto& y=output(x.rows,h,true);
+    auto& y=output(x.rows,h,!options.eval_only);
     int rows=x.size()/g;
-    float* inv=device.array<float>(rows);
+    float* inv=saved_array<float>(rows);
     Grid grid{divup(rows,4)};
     if(graph.pending && injection.out==x.data && injection.width==g && h==4*g &&
        g%128==0 && g>128 && g<=2048 && offset==1.f && eps==1.e-6f) {
@@ -59,58 +115,143 @@ Tensor& Tape::rms(Tensor& x,Parameter& weight,int group,float eps,float offset,i
         graph.emit(device.kernel(name,"arc_residual_rms",16),{uint32_t(rows)},
                    injection.residual,injection.values,injection.weights,x.data,weight.master,y.data,inv);
     } else ops.dispatch("rms_forward",128,grid,x.data,weight.master,y.data,inv,rows,h,g,eps,offset);
-    vjp.emplace_back([this,&x,&y,&weight,inv,h,g,rows,grid,offset,heads,sequence]{
-        if(!written.count(y.grad))return;
-        uint32_t mode=x.requires_grad?(written.insert(x.grad).second?1:2):0;
-        auto at=norm_inputs.find(y.grad);
-        if(at!=norm_inputs.end() && at->second.dy) {
-            const auto& p=at->second;
-            auto dy=p.dy,down=p.weight;
-            int k=p.width;
-            if(mode==2) {
-                std::string key="fold_"+std::to_string(k)+"_"+std::to_string(h)+"_"
-                               +std::to_string(g)+"_"+std::to_string(x.rows)+"_"+std::to_string(p.streams);
-                if(!device.loaded(key))device.load(key,generate_fold(k,h,g,x.rows,p.streams));
-                float* part=graph.temporary<float>(4,size_t(32)*h);
-                auto kernel=device.kernel(key,"arc_fold_pair",128);
-                Grid tiles{32,uint32_t(h/g)};
-                const void* skip=graph.take_skip(x.grad,2ull*x.size());
-                if(p.streams) {
-                    auto panel=graph.temporary<BF16>(39,size_t(k)*h);
-                    ops.dispatch("paired_panel",128,{uint32_t(h/128),uint32_t(k/4)},down,panel,k,h);
-                    graph.emit(kernel,tiles,dy,panel,x.data,weight.master,inv,p.delta,skip,x.grad,part,
-                               p.low,p.up,p.branch,p.side);
-                } else graph.emit(kernel,tiles,dy,down,x.data,weight.master,inv,y.grad,skip,x.grad,part);
-                uint32_t add=!written.insert(weight.grad).second;
-                ops.dispatch("rms_columns",128,{divup(h,128)},part,weight.grad,h,add,8u,1u);
-                return;
+    if(!options.eval_only) {
+        vjp.emplace_back([this,&x,&y,&weight,inv,h,g,rows,grid,offset,heads,sequence]{
+            if(!written.count(y.grad))return;
+            uint32_t mode=x.requires_grad?(written.insert(x.grad).second?1:2):0;
+            auto at=norm_inputs.find(y.grad);
+            if(at!=norm_inputs.end() && at->second.dy) {
+                const auto& p=at->second;
+                auto dy=p.dy,down=p.weight;
+                int k=p.width;
+                if(mode==2) {
+                    std::string key="fold_"+std::to_string(k)+"_"+std::to_string(h)+"_"
+                                   +std::to_string(g)+"_"+std::to_string(x.rows)+"_"+std::to_string(p.streams);
+                    if(!device.loaded(key))device.load(key,generate_fold(k,h,g,x.rows,p.streams));
+                    float* part=graph.temporary<float>(4,size_t(32)*h);
+                    auto kernel=device.kernel(key,"arc_fold_pair",128);
+                    Grid tiles{32,uint32_t(h/g)};
+                    const void* skip=graph.take_skip(x.grad,2ull*x.size());
+                    if(p.streams) {
+                        auto panel=graph.temporary<BF16>(39,size_t(k)*h);
+                        ops.dispatch("paired_panel",128,{uint32_t(h/128),uint32_t(k/4)},down,panel,k,h);
+                        graph.emit(kernel,tiles,dy,panel,x.data,weight.master,inv,p.delta,skip,x.grad,part,
+                                   p.low,p.up,p.branch,p.side);
+                    } else graph.emit(kernel,tiles,dy,down,x.data,weight.master,inv,y.grad,skip,x.grad,part);
+                    uint32_t add=!written.insert(weight.grad).second;
+                    ops.dispatch("rms_columns",128,{divup(h,128)},part,weight.grad,h,add,8u,1u);
+                    return;
+                }
+                gradient(y,Op::NN,k,dy,down);
             }
-            gradient(y,Op::NN,k,dy,down);
-        }
-        float* a=mode?graph.temporary<float>(3,rows):inv;
-        if(mode)ops.dispatch("rms_dot",128,grid,x.data,y.grad,weight.master,inv,a,rows,h,g,offset);
-        uint32_t lanes=h<=32?32:h<=64?16:8;
-        uint32_t blocks=divup(x.rows,lanes)>=256 && h<=1024?
-            std::min(divup(x.rows,16*lanes),128u):1u;
-        uint32_t stride=4*lanes*blocks;
-        float* part=graph.temporary<float>(4,size_t(stride)*h);
-        if(heads==1 && g%8==0 && h>=1024)
-            ops.dispatch("rms_columns8",64,{divup(h,512),stride},x.data,y.grad,weight.master,inv,a,
-                         mode?x.grad:y.grad,part,x.rows,h,g,offset,mode,stride);
-        else ops.dispatch("rms_grad",128,{divup(h,128),stride},x.data,y.grad,weight.master,inv,a,
-                     mode?x.grad:y.grad,part,x.rows,h,g,offset,mode,stride,heads,sequence);
-        uint32_t add=!written.insert(weight.grad).second;
-        void* buffer=blocks>1?graph.temporary<float>(5,size_t(blocks)*h):weight.grad;
-        ops.dispatch("rms_columns",128,{divup(h,128),blocks},part,buffer,h,blocks>1?0u:add,lanes,blocks);
-        if(blocks>1)ops.dispatch("rms_blocks",128,{divup(h,128)},buffer,weight.grad,h,add,lanes,blocks);
-    });
+            float* a=mode?graph.temporary<float>(3,rows):inv;
+            if(mode)ops.dispatch("rms_dot",128,grid,x.data,y.grad,weight.master,inv,a,rows,h,g,offset);
+            uint32_t lanes=h<=32?32:h<=64?16:8;
+            uint32_t blocks=divup(x.rows,lanes)>=256 && h<=1024?
+                std::min(divup(x.rows,16*lanes),128u):1u;
+            uint32_t stride=4*lanes*blocks;
+            float* part=graph.temporary<float>(4,size_t(stride)*h);
+            if(heads==1 && g%8==0 && h>=1024)
+                ops.dispatch("rms_columns8",64,{divup(h,512),stride},x.data,y.grad,weight.master,inv,a,
+                             mode?x.grad:y.grad,part,x.rows,h,g,offset,mode,stride);
+            else ops.dispatch("rms_grad",128,{divup(h,128),stride},x.data,y.grad,weight.master,inv,a,
+                         mode?x.grad:y.grad,part,x.rows,h,g,offset,mode,stride,heads,sequence);
+            uint32_t add=!written.insert(weight.grad).second;
+            void* buffer=blocks>1?graph.temporary<float>(5,size_t(blocks)*h):weight.grad;
+            ops.dispatch("rms_columns",128,{divup(h,128),blocks},part,buffer,h,blocks>1?0u:add,lanes,blocks);
+            if(blocks>1)ops.dispatch("rms_blocks",128,{divup(h,128)},buffer,weight.grad,h,add,lanes,blocks);
+        });
+    }
     return y;
 }
+
+Tensor& Tape::layer_norm(Tensor& x,Parameter& gamma,Parameter& beta,int group,float eps) {
+    check(x);
+    int cols=x.cols,g=group?group:cols;
+    check_scale(gamma,cols);
+    check_scale(beta,cols);
+    if(&gamma==&beta || g<1 || cols%g || !(eps>0.f) || !std::isfinite(eps))
+        throw std::invalid_argument("Invalid LayerNorm parameters");
+    int rows=x.size()/g;
+    auto& y=output(x.rows,cols,!options.eval_only);
+    float* mean=saved_array<float>(rows);
+    float* inv=saved_array<float>(rows);
+    Grid grid{divup(uint32_t(rows),4u)};
+    ops.dispatch("layer_norm_fwd",128,grid,x.data,gamma.master,beta.master,y.data,mean,inv,
+                 uint32_t(rows),uint32_t(cols),uint32_t(g),eps);
+    if(!options.eval_only) {
+        vjp.emplace_back([=,&x,&y,&gamma,&beta] {
+            if(!written.count(y.grad))return;
+            uint32_t add_g=!written.insert(gamma.grad).second;
+            uint32_t add_b=!written.insert(beta.grad).second;
+            ops.dispatch("layer_norm_bwd_wb",256,{divup(uint32_t(cols),256u)},
+                         x.data,y.grad,mean,inv,gamma.grad,beta.grad,
+                         uint32_t(x.rows),uint32_t(cols),uint32_t(g),add_g,add_b);
+            if(x.requires_grad) {
+                uint32_t accum=written.insert(x.grad).second?0u:1u;
+                ops.dispatch("layer_norm_bwd_dx",128,grid,x.data,y.grad,gamma.master,mean,inv,x.grad,
+                             uint32_t(rows),uint32_t(cols),uint32_t(g),accum);
+            }
+        });
+    }
+    return y;
+}
+
+Tensor& Tape::group_norm(Tensor& x,int height,int width,int groups,Parameter& gamma,Parameter& beta,float eps) {
+    check(x);
+    int cols=x.cols;
+    check_scale(gamma,cols);
+    check_scale(beta,cols);
+    if(&gamma==&beta || height<1 || width<1 || groups<1 || cols%groups ||
+       int64_t(height)*width>x.rows || x.rows%(height*width) || !(eps>0.f) || !std::isfinite(eps))
+        throw std::invalid_argument("Invalid GroupNorm parameters");
+    int spatial=height*width,batches=x.rows/spatial,bg=batches*groups;
+    auto& y=output(x.rows,cols,!options.eval_only);
+    float* mean=saved_array<float>(bg);
+    float* inv=saved_array<float>(bg);
+    ops.dispatch("group_norm_fwd",256,{uint32_t(bg)},x.data,gamma.master,beta.master,y.data,mean,inv,
+                 uint32_t(batches),uint32_t(spatial),uint32_t(cols),uint32_t(groups),eps);
+    if(!options.eval_only) {
+        vjp.emplace_back([=,&x,&y,&gamma,&beta] {
+            if(!written.count(y.grad))return;
+            uint32_t add_g=!written.insert(gamma.grad).second;
+            uint32_t add_b=!written.insert(beta.grad).second;
+            ops.dispatch("group_norm_bwd_wb",256,{divup(uint32_t(cols),256u)},
+                         x.data,y.grad,mean,inv,gamma.grad,beta.grad,
+                         uint32_t(batches),uint32_t(spatial),uint32_t(cols),uint32_t(groups),add_g,add_b);
+            if(x.requires_grad) {
+                uint32_t accum=written.insert(x.grad).second?0u:1u;
+                ops.dispatch("group_norm_bwd_dx",256,{uint32_t(bg)},x.data,y.grad,gamma.master,mean,inv,x.grad,
+                             uint32_t(batches),uint32_t(spatial),uint32_t(cols),uint32_t(groups),accum);
+            }
+        });
+    }
+    return y;
+}
+
+Tensor& Tape::gelu(Tensor& x,bool approximate) {
+    check(x);
+    int n=x.size();
+    uint32_t approx=approximate?1u:0u;
+    auto& y=output(x.rows,x.cols,x.requires_grad);
+    Grid grid{divup(uint32_t(n),256u)};
+    ops.dispatch("gelu_fwd",256,grid,x.data,y.data,uint32_t(n),approx);
+    if(y.requires_grad) {
+        vjp.emplace_back([=,&x,&y] {
+            if(!written.count(y.grad) || !x.requires_grad)return;
+            uint32_t accum=written.insert(x.grad).second?0u:1u;
+            ops.dispatch("gelu_bwd",256,grid,x.data,y.grad,x.grad,uint32_t(n),approx,accum);
+        });
+    }
+    return y;
+}
+
 void Tape::accumulate(BF16* dst,BF16* term,int n) {
     if(dst==term)return;
     if(n%8==0)ops.dispatch("combine8",128,{divup(n,1024)},dst,term,n);
     else ops.dispatch("add_bf",256,{divup(n,256)},dst,term,dst,n);
 }
+
 void Tape::gradient(Tensor& x,Op op,int k,const BF16* a,const BF16* b) {
     if(!x.requires_grad)return;
     bool first=written.insert(x.grad).second;
@@ -148,11 +289,12 @@ void Tape::gradient(Tensor& x,Op op,int k,const BF16* a,const BF16* b) {
         optimizer.stage_norm(graph,x.grad,x.size(),squares);
         return;
     }
-    auto dst=first?x.grad:device.array<BF16>(x.size());
+    auto dst=first?x.grad:saved_array<BF16>(x.size());
     ops.mm(op,x.rows,k,x.cols,a,b,dst);
     accumulate(x.grad,dst,x.size());
     if(op==Op::TN && x.size()<1<<25)optimizer.stage_norm(graph,x.grad,x.size());
 }
+
 Tensor& Tape::embedding(Tensor& table,const int32_t* ids,int tokens) {
     check(table);
     if(tokens<1 || !ids)throw std::invalid_argument("Missing token IDs");
@@ -160,30 +302,260 @@ Tensor& Tape::embedding(Tensor& table,const int32_t* ids,int tokens) {
     for(auto& p:optimizer.parameters())
         if(p.weight==table.data && p.kind==Kind::Matrix)is_table=true;
     if(!is_table)throw std::invalid_argument("Create the embedding parameter with Kind::Matrix");
-    auto& x=output(tokens,table.cols,true);
-    ranges.push_back({ids,tokens,table.rows});
+    auto& x=output(tokens,table.cols,!options.eval_only);
+    ranges.push_back({ids,tokens,table.rows,false});
     Grid grid{divup(table.cols,256),uint32_t(tokens)};
     ops.dispatch("gather_tokens",256,grid,table.data,ids,x.data,table.rows,table.cols);
-    vjp.emplace_back([this,&table,&x,ids,grid,tokens] {
-        if(!written.count(x.grad))return;
-        if(written.insert(table.grad).second)graph.clear(table.grad,size_t(table.size())*2);
-        int* links=device.array<int>(2ull*tokens);
-        ops.dispatch("token_links",64,{uint32_t(tokens)},ids,links,tokens);
-        auto prior=tokens<=4096?optimizer.staged_norm(graph,table.grad):nullptr;
-        ops.dispatch("merge_tokens",256,grid,ids,links,x.grad,table.grad,
-                     tokens,table.rows,table.cols);
-        if(prior)optimizer.repair_norm(graph,table.grad,prior,ids,tokens,table.cols);
-    });
+    if(!options.eval_only) {
+        vjp.emplace_back([this,&table,&x,ids,grid,tokens] {
+            if(!written.count(x.grad))return;
+            if(written.insert(table.grad).second)graph.clear(table.grad,size_t(table.size())*2);
+            int* links=saved_array<int>(2ull*tokens);
+            ops.dispatch("token_links",64,{uint32_t(tokens)},ids,links,tokens);
+            auto prior=tokens<=4096?optimizer.staged_norm(graph,table.grad):nullptr;
+            ops.dispatch("merge_tokens",256,grid,ids,links,x.grad,table.grad,
+                         tokens,table.rows,table.cols);
+            if(prior)optimizer.repair_norm(graph,table.grad,prior,ids,tokens,table.cols);
+        });
+    }
     return x;
 }
+
 Tensor& Tape::linear(Tensor& x,Tensor& w) {
     check(x);check(w);
     if(x.cols!=w.cols)throw std::invalid_argument("Incompatible linear dimensions");
     auto& y=output(x.rows,w.rows,x.requires_grad||w.requires_grad);
     ops.mm(Op::NT,x.rows,x.cols,w.rows,x.data,w.data,y.data);
-    record_linear(x,w,y);
+    if(y.requires_grad)record_linear(x,w,y);
     return y;
 }
+
+Tensor& Tape::bmm(Tensor& a,Tensor& b,int batches,Op op) {
+    check(a);check(b);
+    if(batches<1 || a.rows%batches || b.rows%batches)
+        throw std::invalid_argument("Invalid batched matrix dimensions");
+    int ar=a.rows/batches,ac=a.cols,br=b.rows/batches,bc=b.cols;
+    int m=(op==Op::TN)?ac:ar;
+    int k=(op==Op::TN)?ar:ac;
+    int kb=(op==Op::NT)?bc:br;
+    int n=(op==Op::NT)?br:bc;
+    if(k!=kb)throw std::invalid_argument("Incompatible bmm contraction dimension");
+    auto& y=output(batches*m,n,a.requires_grad||b.requires_grad);
+    ops.mm(op,m,k,n,a.data,b.data,y.data,batches);
+    if(y.requires_grad) {
+        vjp.emplace_back([=,&a,&b,&y] {
+            if(!written.count(y.grad))return;
+            if(a.requires_grad) {
+                auto da=destination(a);
+                if(op==Op::NN)ops.mm(Op::NT,m,n,k,y.grad,b.data,da,batches);
+                else if(op==Op::NT)ops.mm(Op::NN,m,n,k,y.grad,b.data,da,batches);
+                else {
+                    // C = A^T @ B (A: [k, m], B: [k, n], dY: [m, n]) -> dA = B @ dY^T ([k, m])
+                    ops.mm(Op::NT,k,n,m,b.data,y.grad,da,batches);
+                }
+                receive(a,da);
+            }
+            if(b.requires_grad) {
+                auto db=destination(b);
+                if(op==Op::NN)ops.mm(Op::TN,k,m,n,a.data,y.grad,db,batches);
+                else if(op==Op::NT) {
+                    // C = A @ B^T (A: [m, k], B: [n, k], dY: [m, n]) -> dB = dY^T @ A ([n, k])
+                    ops.mm(Op::TN,n,m,k,y.grad,a.data,db,batches);
+                } else {
+                    // C = A^T @ B (A: [k, m], B: [k, n], dY: [m, n]) -> dB = A @ dY ([k, n])
+                    ops.mm(Op::NN,k,m,n,a.data,y.grad,db,batches);
+                }
+                receive(b,db);
+            }
+        });
+    }
+    return y;
+}
+
+Tensor& Tape::transpose(Tensor& x,int batches) {
+    check(x);
+    if(batches<1 || x.rows%batches)throw std::invalid_argument("Invalid transpose batch count");
+    int r=x.rows/batches,c=x.cols;
+    auto& y=output(batches*c,r,x.requires_grad);
+    ops.dispatch("transpose_2d",256,{divup(uint32_t(c),16u),divup(uint32_t(r),16u),uint32_t(batches)},
+                 x.data,y.data,uint32_t(r),uint32_t(c),uint32_t(batches),0u);
+    if(y.requires_grad) {
+        vjp.emplace_back([=,&x,&y] {
+            if(!written.count(y.grad) || !x.requires_grad)return;
+            uint32_t accum=written.insert(x.grad).second?0u:1u;
+            ops.dispatch("transpose_2d",256,{divup(uint32_t(r),16u),divup(uint32_t(c),16u),uint32_t(batches)},
+                         y.grad,x.grad,uint32_t(c),uint32_t(r),uint32_t(batches),accum);
+        });
+    }
+    return y;
+}
+
+Tensor& Tape::permute3d(Tensor& x,int d0,int d1,int d2,int p0,int p1,int p2) {
+    check(x);
+    if(d0<1 || d1<1 || d2<1 || int64_t(d0)*d1*d2!=x.size())
+        throw std::invalid_argument("permute3d dimensions do not match tensor size");
+    int perm[3]={p0,p1,p2};
+    bool seen[3]={};
+    for(int p:perm) {
+        if(p<0 || p>2 || seen[p])throw std::invalid_argument("Invalid permute3d axis permutation");
+        seen[p]=true;
+    }
+    int dims[3]={d0,d1,d2};
+    int od0=dims[p0],od1=dims[p1],od2=dims[p2];
+    auto& y=output(od0*od1,od2,x.requires_grad);
+    int total=x.size();
+    ops.dispatch("permute_3d",256,{divup(uint32_t(total),256u)},
+                 x.data,y.data,uint32_t(total),
+                 uint32_t(d0),uint32_t(d1),uint32_t(d2),
+                 uint32_t(p0),uint32_t(p1),uint32_t(p2),0u);
+    if(y.requires_grad) {
+        int inv[3]={};
+        inv[p0]=0;inv[p1]=1;inv[p2]=2;
+        vjp.emplace_back([=,&x,&y] {
+            if(!written.count(y.grad) || !x.requires_grad)return;
+            uint32_t accum=written.insert(x.grad).second?0u:1u;
+            ops.dispatch("permute_3d",256,{divup(uint32_t(total),256u)},
+                         y.grad,x.grad,uint32_t(total),
+                         uint32_t(od0),uint32_t(od1),uint32_t(od2),
+                         uint32_t(inv[0]),uint32_t(inv[1]),uint32_t(inv[2]),accum);
+        });
+    }
+    return y;
+}
+
+Tensor& Tape::concat(Tensor& a,Tensor& b,int axis) {
+    check(a);check(b);
+    if(axis!=0 && axis!=1)throw std::invalid_argument("concat axis must be 0 or 1");
+    if(axis==0) {
+        if(a.cols!=b.cols || a.rows>INT32_MAX-b.rows)
+            throw std::invalid_argument("Incompatible row concat dimensions");
+        auto& y=output(a.rows+b.rows,a.cols,a.requires_grad||b.requires_grad);
+        graph.move(y.data,a.data,size_t(a.size())*2);
+        graph.move(y.data+a.size(),b.data,size_t(b.size())*2);
+        if(y.requires_grad) {
+            vjp.emplace_back([this,&a,&b,&y] {
+                if(!written.count(y.grad))return;
+                if(a.requires_grad) {
+                    if(written.insert(a.grad).second)graph.move(a.grad,y.grad,size_t(a.size())*2);
+                    else accumulate(a.grad,y.grad,a.size());
+                }
+                if(b.requires_grad) {
+                    BF16* src=y.grad+a.size();
+                    if(written.insert(b.grad).second)graph.move(b.grad,src,size_t(b.size())*2);
+                    else accumulate(b.grad,src,b.size());
+                }
+            });
+        }
+        return y;
+    }
+    if(a.rows!=b.rows || a.cols>INT32_MAX-b.cols)
+        throw std::invalid_argument("Incompatible column concat dimensions");
+    auto& y=output(a.rows,a.cols+b.cols,a.requires_grad||b.requires_grad);
+    int total=y.size();
+    ops.dispatch("concat_axis1",256,{divup(uint32_t(total),256u)},
+                 a.data,b.data,y.data,uint32_t(total),uint32_t(a.cols),uint32_t(b.cols),0u,0u,0u);
+    if(y.requires_grad) {
+        vjp.emplace_back([=,&a,&b,&y] {
+            if(!written.count(y.grad))return;
+            uint32_t mode_a=a.requires_grad?(written.insert(a.grad).second?1u:2u):0u;
+            uint32_t mode_b=b.requires_grad?(written.insert(b.grad).second?1u:2u):0u;
+            if(!mode_a && !mode_b)return;
+            BF16* ga=mode_a?a.grad:y.grad;
+            BF16* gb=mode_b?b.grad:y.grad;
+            ops.dispatch("concat_axis1",256,{divup(uint32_t(total),256u)},
+                         ga,gb,y.grad,uint32_t(total),uint32_t(a.cols),uint32_t(b.cols),1u,mode_a,mode_b);
+        });
+    }
+    return y;
+}
+
+Tensor& Tape::concat(const std::vector<Tensor*>& parts,int axis) {
+    if(parts.empty())throw std::invalid_argument("Empty concat tensor list");
+    for(auto* p:parts)if(!p)throw std::invalid_argument("Null tensor in concat");
+    Tensor* cur=parts[0];
+    check(*cur);
+    for(size_t i=1;i<parts.size();++i)cur=&concat(*cur,*parts[i],axis);
+    return *cur;
+}
+
+Tensor& Tape::slice(Tensor& x,int row_offset,int rows,int col_offset,int cols) {
+    check(x);
+    if(row_offset<0 || col_offset<0 || rows<1 || cols<1 ||
+       row_offset>x.rows-rows || col_offset>x.cols-cols)
+        throw std::invalid_argument("Slice out of bounds");
+    auto& y=output(rows,cols,x.requires_grad);
+    int total=y.size();
+    ops.dispatch("slice_2d",256,{divup(uint32_t(total),256u)},
+                 x.data,y.data,uint32_t(total),uint32_t(x.cols),
+                 uint32_t(row_offset),uint32_t(rows),uint32_t(col_offset),uint32_t(cols),0u,0u);
+    if(y.requires_grad) {
+        vjp.emplace_back([=,&x,&y] {
+            if(!written.count(y.grad) || !x.requires_grad)return;
+            bool first=written.insert(x.grad).second;
+            if(first)graph.clear(x.grad,size_t(x.size())*2);
+            ops.dispatch("slice_2d",256,{divup(uint32_t(total),256u)},
+                         y.grad,x.grad,uint32_t(total),uint32_t(x.cols),
+                         uint32_t(row_offset),uint32_t(rows),uint32_t(col_offset),uint32_t(cols),
+                         1u,first?0u:1u);
+        });
+    }
+    return y;
+}
+
+Tensor& Tape::binary_broadcast(Tensor& a,Tensor& b,int op_code) {
+    check(a);check(b);
+    bool row_ok=(a.rows==b.rows || a.rows==1 || b.rows==1);
+    bool col_ok=(a.cols==b.cols || a.cols==1 || b.cols==1);
+    if(!row_ok || !col_ok)throw std::invalid_argument("Incompatible tensor shapes for broadcast binary op");
+    int out_r=std::max(a.rows,b.rows),out_c=std::max(a.cols,b.cols);
+    auto& y=output(out_r,out_c,a.requires_grad||b.requires_grad);
+    int total=y.size();
+    ops.dispatch("bcast_binary_fwd",256,{divup(uint32_t(total),256u)},
+                 a.data,b.data,y.data,
+                 uint32_t(out_r),uint32_t(out_c),
+                 uint32_t(a.rows),uint32_t(a.cols),uint32_t(b.rows),uint32_t(b.cols),
+                 uint32_t(op_code));
+    if(y.requires_grad) {
+        vjp.emplace_back([=,&a,&b,&y] {
+            if(!written.count(y.grad))return;
+            if(a.requires_grad) {
+                uint32_t accum=written.insert(a.grad).second?0u:1u;
+                ops.dispatch("bcast_binary_bwd",256,{divup(uint32_t(a.size()),256u)},
+                             a.data,b.data,y.grad,a.grad,
+                             uint32_t(out_r),uint32_t(out_c),
+                             uint32_t(a.rows),uint32_t(a.cols),uint32_t(b.rows),uint32_t(b.cols),
+                             uint32_t(op_code),0u,accum);
+            }
+            if(b.requires_grad) {
+                uint32_t accum=written.insert(b.grad).second?0u:1u;
+                ops.dispatch("bcast_binary_bwd",256,{divup(uint32_t(b.size()),256u)},
+                             a.data,b.data,y.grad,b.grad,
+                             uint32_t(out_r),uint32_t(out_c),
+                             uint32_t(a.rows),uint32_t(a.cols),uint32_t(b.rows),uint32_t(b.cols),
+                             uint32_t(op_code),1u,accum);
+            }
+        });
+    }
+    return y;
+}
+
+Tensor& Tape::scale_by(Tensor& x,float factor) {
+    check(x);
+    if(!std::isfinite(factor))throw std::invalid_argument("Nonfinite scale factor");
+    int n=x.size();
+    auto& y=output(x.rows,x.cols,x.requires_grad);
+    Grid grid{divup(uint32_t(n),256u)};
+    ops.dispatch("scale_bf",256,grid,x.data,y.data,uint32_t(n),factor,0u);
+    if(y.requires_grad) {
+        vjp.emplace_back([=,&x,&y] {
+            if(!written.count(y.grad) || !x.requires_grad)return;
+            uint32_t accum=written.insert(x.grad).second?0u:1u;
+            ops.dispatch("scale_bf",256,grid,y.grad,x.grad,uint32_t(n),factor,accum);
+        });
+    }
+    return y;
+}
+
 void Tape::record_linear(Tensor& x,Tensor& w,Tensor& y) {
     struct Linear {
         Tape* tape;
@@ -242,20 +614,24 @@ void Tape::record_linear(Tensor& x,Tensor& w,Tensor& y) {
                      a.y.grad,a.w.data,b.y.grad,b.w.data,a.x.grad,h,c);
     };
 }
+
 void Tape::activation(Tensor& gate,Tensor& up,Tensor& y,bool fused) {
     int n=y.size();
     if(!fused)ops.dispatch("swiglu",256,{divup(n,256)},gate.data,up.data,y.data,n);
-    vjp.emplace_back([this,&gate,&up,&y,n] {
-        if(!written.count(y.grad))return;
-        auto target=[&](Tensor& x){
-            return x.requires_grad && written.insert(x.grad).second?x.grad:device.array<BF16>(n);
-        };
-        auto dg=target(gate),du=target(up);
-        ops.dispatch("swiglu_bwd",256,{divup(n,256)},gate.data,up.data,y.grad,dg,du,n);
-        if(gate.requires_grad)accumulate(gate.grad,dg,n);
-        if(up.requires_grad)accumulate(up.grad,du,n);
-    });
+    if(y.requires_grad) {
+        vjp.emplace_back([this,&gate,&up,&y,n] {
+            if(!written.count(y.grad))return;
+            auto target=[&](Tensor& x){
+                return x.requires_grad && written.insert(x.grad).second?x.grad:saved_array<BF16>(n);
+            };
+            auto dg=target(gate),du=target(up);
+            ops.dispatch("swiglu_bwd",256,{divup(n,256)},gate.data,up.data,y.grad,dg,du,n);
+            if(gate.requires_grad)accumulate(gate.grad,dg,n);
+            if(up.requires_grad)accumulate(up.grad,du,n);
+        });
+    }
 }
+
 Tensor& Tape::swiglu(Tensor& gate,Tensor& up) {
     check(gate);check(up);
     if(gate.rows!=up.rows || gate.cols!=up.cols)throw std::invalid_argument("SwiGLU shape mismatch");
@@ -263,32 +639,44 @@ Tensor& Tape::swiglu(Tensor& gate,Tensor& up) {
     activation(gate,up,y);
     return y;
 }
+
 Tensor& Tape::add(Tensor& a,Tensor& b) {
     check(a);check(b);
-    if(a.rows!=b.rows || a.cols!=b.cols)throw std::invalid_argument("Add shape mismatch");
+    if(a.rows!=b.rows || a.cols!=b.cols)return binary_broadcast(a,b,0);
     auto& y=output(a.rows,a.cols,a.requires_grad||b.requires_grad);
     int n=a.size();
     ops.dispatch("add_bf",256,{divup(n,256)},a.data,b.data,y.data,n);
-    vjp.emplace_back([this,&a,&b,&y,n] {
-        if(!written.count(y.grad))return;
-        for(auto x:{&a,&b}) {
-            if(!x->requires_grad)continue;
-            if(written.insert(x->grad).second)graph.move(x->grad,y.grad,2ull*n);
-            else accumulate(x->grad,y.grad,n);
-        }
-    });
+    if(y.requires_grad) {
+        vjp.emplace_back([this,&a,&b,&y,n] {
+            if(!written.count(y.grad))return;
+            for(auto x:{&a,&b}) {
+                if(!x->requires_grad)continue;
+                if(written.insert(x->grad).second)graph.move(x->grad,y.grad,2ull*n);
+                else accumulate(x->grad,y.grad,n);
+            }
+        });
+    }
     return y;
 }
+
+Tensor& Tape::sub(Tensor& a,Tensor& b) {
+    return binary_broadcast(a,b,1);
+}
+
+Tensor& Tape::mul(Tensor& a,Tensor& b) {
+    return binary_broadcast(a,b,2);
+}
+
 Tensor& Tape::mlp(Tensor& x,Tensor& gate,Tensor& up,Tensor& down) {
     check(x);check(gate);check(up);check(down);
     int m=x.rows,k=x.cols,n=gate.rows;
     if(gate.cols!=k || up.cols!=k || up.rows!=n || down.cols!=n)
         throw std::invalid_argument("Invalid gated MLP dimensions");
-    if(m%64==0 && n%64==0 && k%32==0 && m>=256 && n>=256 && k>=384 &&
+    if(!options.eval_only && m%64==0 && n%64==0 && k%32==0 && m>=256 && n>=256 && k>=384 &&
        std::max({m,k,n})<=65536 && int64_t(m)*n<(1<<30) &&
        int64_t(m)*k<(1<<30) && int64_t(n)*k<(1<<30)) {
         if(!silu_table) {
-            silu_table=device.array<float>(3*65536);
+            silu_table=owned_array<float>(3*65536);
             Graph setup(device);
             Ops(setup).dispatch("silu_table",256,{256},silu_table);
             setup.run();
@@ -354,16 +742,164 @@ Tensor& Tape::mlp(Tensor& x,Tensor& gate,Tensor& up,Tensor& down) {
     auto& u=linear(x,up);
     return linear(swiglu(g,u),down);
 }
+
+Tensor& Tape::checkpoint(Tensor& x,const std::function<Tensor&(Tensor&)>& segment) {
+    return checkpoint(std::vector<Tensor*>{&x},[&x,segment]() -> Tensor& {return segment(x);});
+}
+
+Tensor& Tape::checkpoint(const std::vector<Tensor*>& segment_inputs,const std::function<Tensor&()>& segment) {
+    if(!segment || segment_inputs.empty())
+        throw std::invalid_argument("Invalid checkpoint segment or inputs");
+    for(Tensor* in:segment_inputs) {
+        if(!in)throw std::invalid_argument("Null tensor input to checkpoint");
+        check(*in);
+    }
+    if(ckpt_mode_!=CheckpointMode::None)
+        throw std::logic_error("Nested checkpoint() is not supported");
+
+    // Flush any pending cross-op fusion before entering the shared checkpoint arena.
+    graph.flush();
+
+    auto captured=std::make_shared<std::vector<void*>>();
+    std::vector<std::function<void()>> saved_vjp;
+    saved_vjp.swap(vjp);
+    auto saved_norms=norm_inputs;
+    auto saved_ranges_len=ranges.size();
+    auto saved_aux_len=auxiliary.size();
+
+    ckpt_mode_=CheckpointMode::ForwardCapture;
+    ckpt_capture_=captured.get();
+    ckpt_cursor_=0;
+    Tensor* inner_out=nullptr;
+    try {
+        inner_out=&segment();
+        graph.flush();
+    } catch(...) {
+        ckpt_mode_=CheckpointMode::None;
+        ckpt_capture_=nullptr;
+        vjp.swap(saved_vjp);
+        throw;
+    }
+    ckpt_mode_=CheckpointMode::None;
+    ckpt_capture_=nullptr;
+    // Discard forward-capture VJPs and norm folding state; recompute pass builds fresh VJPs.
+    vjp.swap(saved_vjp);
+    norm_inputs=saved_norms;
+
+    bool any_grad=!options.eval_only && inner_out->requires_grad;
+    auto& outer_y=output(inner_out->rows,inner_out->cols,any_grad);
+    graph.move(outer_y.data,inner_out->data,size_t(inner_out->size())*2);
+
+    if(any_grad) {
+        vjp.emplace_back([this,segment,captured,&outer_y,saved_ranges_len,saved_aux_len] {
+            if(!written.count(outer_y.grad))return;
+            graph.materialize();
+            graph.flush_tn();
+            graph.flush();
+
+            std::vector<std::function<void()>> outer_vjp;
+            outer_vjp.swap(vjp);
+            auto outer_norms=norm_inputs;
+            size_t ranges_before=ranges.size();
+            size_t aux_before=auxiliary.size();
+
+            ckpt_mode_=CheckpointMode::RecomputeBackward;
+            ckpt_replay_=captured.get();
+            ckpt_cursor_=0;
+            size_t slots_before=ckpt_slots_.size();
+
+            Tensor& recomputed=segment();
+            graph.flush();
+            // Do not duplicate ID range checks or auxiliary loss pointers during recompute.
+            if(ranges.size()>ranges_before)ranges.resize(ranges_before);
+            if(auxiliary.size()>aux_before)auxiliary.resize(aux_before);
+            (void)saved_ranges_len;
+            (void)saved_aux_len;
+
+            if(recomputed.grad) {
+                graph.move(recomputed.grad,outer_y.grad,size_t(outer_y.size())*2);
+                written.insert(recomputed.grad);
+            }
+            for(auto it=vjp.rbegin();it!=vjp.rend();++it)(*it)();
+
+            // Ensure all kernels reading the shared checkpoint arena are emitted before
+            // an earlier checkpointed segment reuses the same arena slots.
+            graph.materialize();
+            graph.flush_tn();
+            graph.flush();
+
+            for(void* ptr:*captured)written.erase(ptr);
+            for(size_t i=0;i<ckpt_slots_.size();++i) {
+                written.erase(ckpt_slots_[i].first);
+                if(i>=slots_before)norm_inputs.erase(static_cast<BF16*>(ckpt_slots_[i].first));
+            }
+            ckpt_mode_=CheckpointMode::None;
+            ckpt_replay_=nullptr;
+            norm_inputs=std::move(outer_norms);
+            vjp.swap(outer_vjp);
+        });
+    }
+    return outer_y;
+}
+
+void Tape::compile_forward(Tensor& y) {
+    check(y);
+    graph.finish();
+    forward_ready=true;
+}
+
 void Tape::auxiliary_scale(float value) {
-    if(ready || !std::isfinite(value))throw std::invalid_argument("Invalid auxiliary scale");
+    if(ready || forward_ready || !std::isfinite(value))
+        throw std::invalid_argument("Invalid auxiliary scale");
     auxiliary_weight=value;
 }
+
+void Tape::setup_accumulation() {
+    const auto& params=optimizer.parameters();
+    accum_buffers_.resize(params.size());
+    std::vector<uint64_t> plan;
+    for(size_t idx=0;idx<params.size();++idx) {
+        const auto& p=params[idx];
+        float* abuf=owned_array<float>(p.size());
+        device.zero(abuf,size_t(p.size())*sizeof(float));
+        accum_buffers_[idx]=abuf;
+        for(size_t off=0;off<size_t(p.size());off+=2048) {
+            size_t len=std::min<size_t>(2048,size_t(p.size())-off);
+            uintptr_t gptr=uintptr_t(p.grad)+off*(p.vector()?4u:2u);
+            plan.insert(plan.end(),{gptr,uintptr_t(abuf+off),len,uint64_t(p.vector())});
+        }
+    }
+    uint32_t tiles=uint32_t(plan.size()/4);
+    auto* plan_dev=owned_array<uint64_t>(plan.size());
+    device.transfer(plan_dev,plan.data(),plan.size()*sizeof(uint64_t));
+    accum_scale_=owned_array<float>(1);
+
+    accum_graph_=std::make_unique<Graph>(device);
+    Ops(*accum_graph_).dispatch("accum_grads",256,{tiles},plan_dev);
+    accum_graph_->finish();
+
+    apply_graph_=std::make_unique<Graph>(device);
+    Ops(*apply_graph_).dispatch("finalize_accum_grads",256,{tiles},plan_dev,accum_scale_);
+    optimizer.record(*apply_graph_);
+    apply_graph_->finish();
+}
+
 void Tape::finish(Tensor& y) {
     if(!auxiliary.empty()){
-        auto values=device.array<float*>(auxiliary.size());
+        if(!device.loaded("attention")) {
+            const char* dir=std::getenv("AXEL_MODULE_DIR");
+            device.load_file("attention",dir?std::string(dir)+"/attention.bin":"build/attention.bin");
+        }
+        auto values=owned_array<float*>(auxiliary.size());
         device.transfer(values,auxiliary.data(),auxiliary.size()*sizeof(float*));
         graph.emit(device.kernel("attention","aux_mean",16),{1},values,loss,
                    uint32_t(auxiliary.size()),auxiliary_weight);
+    }
+    if(options.eval_only) {
+        graph.finish();
+        forward_ready=true;
+        has_eval_loss=true;
+        return;
     }
     optimizer.plan_norm();
     written.insert(y.grad);
@@ -373,56 +909,143 @@ void Tape::finish(Tensor& y) {
             throw std::logic_error("Parameter does not participate in the loss");
     graph.materialize();
     graph.flush_tn();
-    optimizer.record(graph);
-    graph.finish();
+    if(options.grad_accum_steps>1) {
+        graph.finish();
+        setup_accumulation();
+    } else {
+        optimizer.record(graph);
+        graph.finish();
+    }
     ready=true;
 }
+
 void Tape::mse(Tensor& y,const float* target) {
     check(y);
-    if(!y.requires_grad || !target)throw std::invalid_argument("MSE needs labels and trainable output");
+    if(!target || (!options.eval_only && !y.requires_grad))
+        throw std::invalid_argument("MSE needs labels and trainable output");
     int n=y.size();
     uint32_t blocks=n<=255*1024?1u:std::min(64u,divup(n,16*1024));
-    float* partial=device.array<float>(blocks);
-    ops.dispatch("mse",1024,{blocks},y.data,target,y.grad,partial,n);
+    float* partial=owned_array<float>(blocks);
+    if(options.eval_only)ops.dispatch("mse_eval",1024,{blocks},y.data,target,partial,n);
+    else ops.dispatch("mse",1024,{blocks},y.data,target,y.grad,partial,n);
     ops.dispatch("mean_loss",1024,{1},partial,loss,blocks,n);
     finish(y);
 }
+
 void Tape::token_loss(Tensor& y,const int32_t* labels) {
     check(y);
-    if(!y.requires_grad || !labels)throw std::invalid_argument("Expected token targets and trainable output");
-    ranges.push_back({labels,y.rows,y.cols});
-    ops.token_loss(y.rows,y.cols,y.data,labels,y.grad,loss);
+    if(!labels || (!options.eval_only && !y.requires_grad))
+        throw std::invalid_argument("Expected token targets and trainable output");
+    ranges.push_back({labels,y.rows,y.cols,true});
+    ops.token_loss(y.rows,y.cols,y.data,labels,options.eval_only?nullptr:y.grad,loss);
     finish(y);
 }
+
 void Tape::cross_entropy(Tensor& y,const int32_t* labels) {
     check(y);
-    if(!y.requires_grad || !labels)throw std::invalid_argument("CE needs labels and trainable output");
-    ranges.push_back({labels,y.rows,y.cols});
-    float* rows=device.array<float>(y.rows);
-    ops.dispatch("classification",256,{uint32_t(y.rows)},y.data,labels,y.grad,rows,y.rows,y.cols);
-    ops.dispatch("mean_loss",1024,{1},rows,loss,y.rows,y.rows);
+    if(!labels || (!options.eval_only && !y.requires_grad))
+        throw std::invalid_argument("CE needs labels and trainable output");
+    ranges.push_back({labels,y.rows,y.cols,true});
+    float* rows=owned_array<float>(y.rows);
+    float* valid_info=owned_array<float>(2);
+    ops.dispatch("count_valid_labels",256,{1},labels,valid_info,uint32_t(y.rows),uint32_t(y.cols),0u);
+    uint32_t write_grad=options.eval_only?0u:1u;
+    BF16* grad_arg=options.eval_only?y.data:y.grad;
+    ops.dispatch("classification_masked",256,{uint32_t(y.rows)},
+                 y.data,labels,valid_info,grad_arg,rows,uint32_t(y.rows),uint32_t(y.cols),write_grad);
+    ops.dispatch("mean_loss_masked",1024,{1},rows,valid_info,loss,uint32_t(y.rows));
     finish(y);
 }
+
+void Tape::set_lr(double lr) {
+    if(!(lr>=0.0) || !std::isfinite(lr))throw std::invalid_argument("Invalid learning rate override");
+    lr_override_=lr;
+}
+
+void Tape::clear_lr_override() {
+    lr_override_=-1.0;
+}
+
 void Tape::feed(Tensor& x,const BF16* data) {
     if(!inputs.count(&x) || !data)throw std::invalid_argument("Invalid input");
     device.transfer(x.data,data,2ull*x.size());
 }
+
 void Tape::validate_ids() {
     // Reject a malformed batch before any weight or optimizer state changes.
     for(const auto& range:ranges){
         id_check.resize(range.length);
         device.transfer(id_check.data(),range.ptr,id_check.size()*sizeof(int32_t));
-        for(int id:id_check)if(id<0 || id>=range.classes)
-            throw std::out_of_range("Token or class outside the allowed range");
+        for(int id:id_check)
+            if((!range.allow_negative && id<0) || id>=range.classes)
+                throw std::out_of_range("Token or class outside the allowed range");
     }
 }
+
+void Tape::forward() {
+    if(!forward_ready && !ready)
+        throw std::logic_error("Call compile_forward() or a loss function before forward()");
+    if(ready && !options.eval_only && options.grad_accum_steps<=1)
+        throw std::logic_error("Use Options::eval_only=true or compile_forward() for pure forward execution");
+    validate_ids();
+    graph.run();
+}
+
+float Tape::eval() {
+    if(!forward_ready || !has_eval_loss)
+        throw std::logic_error("Construct Tape with Options::eval_only=true and attach a loss before eval()");
+    validate_ids();
+    graph.run();
+    float value=0.f;
+    device.transfer(&value,loss,sizeof(float));
+    if(!std::isfinite(value))throw std::runtime_error("Nonfinite evaluation loss");
+    return value;
+}
+
+float Tape::accumulate() {
+    if(!ready || options.grad_accum_steps<=1 || !accum_graph_)
+        throw std::logic_error("Set Options::grad_accum_steps > 1 before recording to use accumulate()");
+    validate_ids();
+    graph.run();
+    float micro_loss=0.f;
+    device.transfer(&micro_loss,loss,sizeof(float));
+    if(!std::isfinite(micro_loss))
+        throw std::runtime_error("Nonfinite micro-batch loss during gradient accumulation");
+    accum_graph_->run();
+    accum_loss_sum_+=double(micro_loss);
+    ++accum_count_;
+    return micro_loss;
+}
+
 Metrics Tape::step() {
     if(!ready)throw std::logic_error("Call a loss function to complete the graph");
     validate_ids();
     int next=iteration+1;
-    optimizer.prepare(next);
+    double cur_lr=options.learning_rate(next,lr_override_);
+    if(options.grad_accum_steps>1) {
+        graph.run();
+        float last_loss=0.f;
+        device.transfer(&last_loss,loss,sizeof(float));
+        if(!std::isfinite(last_loss))
+            throw std::runtime_error("Nonfinite micro-batch loss. Discard this tape before resuming training");
+        accum_graph_->run();
+        double mean_loss=(accum_loss_sum_+double(last_loss))/double(accum_count_+1);
+        float inv_count=1.f/float(accum_count_+1);
+        device.transfer(accum_scale_,&inv_count,sizeof(float));
+        optimizer.prepare(next,lr_override_);
+        apply_graph_->run();
+        accum_loss_sum_=0.0;
+        accum_count_=0;
+        Metrics m{next,float(mean_loss),0.f,float(cur_lr)};
+        device.transfer(&m.grad_norm,optimizer.norm,4);
+        iteration=next;
+        if(!std::isfinite(m.loss)||!std::isfinite(m.grad_norm))
+            throw std::runtime_error("Nonfinite step. Discard this tape before resuming training");
+        return m;
+    }
+    optimizer.prepare(next,lr_override_);
     graph.run();
-    Metrics m{next,0,0,options.schedule(next)[3]};
+    Metrics m{next,0,0,float(cur_lr)};
     device.transfer(&m.loss,loss,4);
     device.transfer(&m.grad_norm,optimizer.norm,4);
     iteration=next;

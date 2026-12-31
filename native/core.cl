@@ -117,20 +117,29 @@ GROUP32 kernel void finish_norm(global const float* partial,global float* dst,ui
     float sum=ordered_sum(partial+WG*n,n,tmp);
     if(!LID)dst[WG]=max(sqrt(sum),floor_val);
 }
-inline float clip(global const float* norm) {
-    return min(1.f,native_recip(*norm+1.e-6f));
+inline float clip_h(global const float* norm,global const float* h) {
+    if(h[9]!=0.f)return min(1.f,native_recip(*norm+1.e-6f));
+    float lim=h[8];
+    if(lim<=0.f)return 1.f;
+    return lim==1.f?min(1.f,native_recip(*norm+1.e-6f))
+                   :min(1.f,lim*native_recip(*norm+1.e-6f));
 }
 inline float adamw(float p,float g,float* m,float* v,global const float* h) {
-    *m=fma(0.1f,g-*m,*m);
-    *v=fma(.05f*g,g,.95f*(*v));
-    return p*h[0]-native_divide(h[1]*(*m),fma(native_sqrt(*v),h[2],1.e-8f));
+    if(h[9]!=0.f) {
+        *m=fma(0.1f,g-*m,*m);
+        *v=fma(.05f*g,g,.95f*(*v));
+        return p*h[0]-native_divide(h[1]*(*m),fma(native_sqrt(*v),h[2],1.e-8f));
+    }
+    *m=fma(h[4],g-*m,*m);
+    *v=fma(h[5]*g,g,h[6]*(*v));
+    return p*h[0]-native_divide(h[1]*(*m),fma(native_sqrt(*v),h[2],h[7]));
 }
 GROUP kernel void adam_matrix(global float* master,global bf* w,global const bf* grad,
         global bf* first,global bf* second,global const float* norm,global const float* h,uint n) {
     uint i=IDX;
     if(i>=n)return;
     float m=widen(first[i]),v=widen(second[i]);
-    float p=adamw(master[i],widen(grad[i])*clip(norm),&m,&v,h);
+    float p=adamw(master[i],widen(grad[i])*clip_h(norm,h),&m,&v,h);
     master[i]=p; w[i]=narrow(p);
     first[i]=narrow(m); second[i]=narrow(v);
 }
@@ -141,19 +150,20 @@ GROUP kernel void adam_vectors(global const ulong* plan,global const float* norm
     global float* first=(global float*)plan[2];
     global float* second=(global float*)plan[3];
     uint n=(uint)plan[4];
+    float scale=clip_h(norm,h);
     for(uint i=LID;i<n;i+=256){
         float m=first[i],v=second[i];
-        master[i]=adamw(master[i],grad[i]*clip(norm),&m,&v,h);
+        master[i]=adamw(master[i],grad[i]*scale,&m,&v,h);
         first[i]=m; second[i]=v;
     }
 }
 GROUP32 kernel void direction8(global const bf* grad,global bf* momentum,global const float* norm,
-                            global bf* out,global float* partial,uint n) {
+                            global bf* out,global float* partial,uint n,global const float* h) {
     local float tmp[4];
     float8 square=(float8)(0.f);
     uint i=IDX;
     if(i<n/8) {
-        float8 g=wide8(pack8(wide8(vload8(i,grad))*clip(norm)));
+        float8 g=wide8(pack8(wide8(vload8(i,grad))*clip_h(norm,h)));
         float8 m=wide8(vload8(i,momentum));
         ushort8 v=pack8(fma((float8)(.05f),g-m,m));
         ushort8 u=pack8(fma((float8)(.95f),wide8(v)-g,g));
@@ -167,9 +177,9 @@ GROUP32 kernel void direction8(global const bf* grad,global bf* momentum,global 
     store_partial(tmp,partial,s.x+s.y);
 }
 GROUP32 kernel void direction(global const bf* grad,global bf* momentum,global const float* norm,
-                            global bf* out,global float* partial,uint n) {
+                            global bf* out,global float* partial,uint n,global const float* h) {
     local float tmp[4];
-    float x[8],scale=clip(norm);
+    float x[8],scale=clip_h(norm,h);
     #pragma unroll
     for(uint j=0;j<8;j++){
         uint i=WG*1024+8*LID+j;
@@ -622,21 +632,41 @@ GROUP32 kernel void gated_norm_grad(global const bf *x,global const bf *gate,glo
     uint row=IDX/32,lane=IDX%32;
     if(row>=rows)return;
     uint base=row*h;
-    float u=inv[row],dot=0.f,t[4];
-    for(uint j=0;j<h/32;j++) {
-        uint i=j*32+lane,idx=base+i;
+    float u=inv[row],dot=0.f;
+    if((h==32 || h==64 || h==128)) {
+        float t[4];
+        for(uint j=0;j<h/32;j++) {
+            uint i=j*32+lane,idx=base+i;
+            float x0=widen(x[idx]),v=rounded(x0*u);
+            float z=widen(gate[idx]),s=1.f/(1.f+exp(-z));
+            float d=widen(dy[idx]),f=d*s;
+            dw[idx]=f*v;
+            dg[idx]=narrow(((d*(w[i]*v))*(1.f-s))*s);
+            t[j]=rounded(f*w[i]);
+            dot+=t[j]*x0;
+        }
+        float a=((-.5f*adjacent32(dot))*((u*u)*u))*(1.f/(float)h);
+        for(uint j=0;j<h/32;j++){
+            uint idx=base+j*32+lane;
+            dx[idx]=narrow(t[j]*u+a*(widen(x[idx])*2.f));
+        }
+        return;
+    }
+    for(uint i=lane;i<h;i+=32) {
+        uint idx=base+i;
         float x0=widen(x[idx]),v=rounded(x0*u);
         float z=widen(gate[idx]),s=1.f/(1.f+exp(-z));
         float d=widen(dy[idx]),f=d*s;
         dw[idx]=f*v;
         dg[idx]=narrow(((d*(w[i]*v))*(1.f-s))*s);
-        t[j]=rounded(f*w[i]);
-        dot+=t[j]*x0;
+        dot+=rounded(f*w[i])*x0;
     }
     float a=((-.5f*adjacent32(dot))*((u*u)*u))*(1.f/(float)h);
-    for(uint j=0;j<h/32;j++){
-        uint idx=base+j*32+lane;
-        dx[idx]=narrow(t[j]*u+a*(widen(x[idx])*2.f));
+    for(uint i=lane;i<h;i+=32) {
+        uint idx=base+i;
+        float z=widen(gate[idx]),s=1.f/(1.f+exp(-z));
+        float tj=rounded((widen(dy[idx])*s)*w[i]);
+        dx[idx]=narrow(tj*u+a*(widen(x[idx])*2.f));
     }
 }
 GROUP kernel void column_terms(global const float *x,global float *dest,uint rows,uint h,uint stride) {
@@ -812,12 +842,18 @@ GROUP kernel void adam_matrix8(global float *master,global bf *w,global const bf
        global bf *first,global bf *second,global const float *norm,global const float *h,uint n) {
     uint i=IDX;
     if(i>=n/8)return;
-    float8 g=wide8(vload8(i,grad))*clip(norm);
+    float8 g=wide8(vload8(i,grad))*clip_h(norm,h);
     float8 m=wide8(vload8(i,first)),v=wide8(vload8(i,second));
     float8 p=vload8(i,master);
-    m=fma((float8)(.1f),g-m,m);
-    v=fma(.05f*g,g,.95f*v);
-    p=p*h[0]-native_divide(h[1]*m,fma(native_sqrt(v),(float8)(h[2]),(float8)(1.e-8f)));
+    if(h[9]!=0.f) {
+        m=fma((float8)(.1f),g-m,m);
+        v=fma(.05f*g,g,.95f*v);
+        p=p*h[0]-native_divide(h[1]*m,fma(native_sqrt(v),(float8)(h[2]),(float8)(1.e-8f)));
+    } else {
+        m=fma((float8)(h[4]),g-m,m);
+        v=fma(h[5]*g,g,h[6]*v);
+        p=p*h[0]-native_divide(h[1]*m,fma(native_sqrt(v),(float8)(h[2]),(float8)(h[7])));
+    }
     vstore8(p,i,master);
     vstore8(pack8(p),i,w);
     vstore8(pack8(m),i,first);
@@ -1055,10 +1091,16 @@ kernel void panel_adam(global const ulong *table,global const float *norm,global
     uint8 hp=convert_uint8(w)-(vb>>15);
     float8 p=as_float8((hp<<16)|convert_uint8(low));
     float8 m=as_float8(mb<<16),v=as_float8((vb&32767u)<<16);
-    float8 g=wide8(g0)*clip(norm);
-    m=fma((float8)(.1f),g-m,m);
-    v=fma(.05f*g,g,.95f*v);
-    p=p*h[0]-native_divide(h[1]*m,fma(native_sqrt(v),(float8)(h[2]),(float8)(1.e-8f)));
+    float8 g=wide8(g0)*clip_h(norm,h);
+    if(h[9]!=0.f) {
+        m=fma((float8)(.1f),g-m,m);
+        v=fma(.05f*g,g,.95f*v);
+        p=p*h[0]-native_divide(h[1]*m,fma(native_sqrt(v),(float8)(h[2]),(float8)(1.e-8f)));
+    } else {
+        m=fma((float8)(h[4]),g-m,m);
+        v=fma(h[5]*g,g,h[6]*v);
+        p=p*h[0]-native_divide(h[1]*m,fma(native_sqrt(v),(float8)(h[2]),(float8)(h[7])));
+    }
     ushort8 weight=pack8(p);
     uint8 bits=as_uint8(p);
     mb=convert_uint8(pack8(m));
@@ -1110,7 +1152,7 @@ GROUP32 kernel void update_fp32(global const ulong *plan,global const float *nor
     global float *first=(global float*)plan[3];
     global float *second=(global float*)plan[4];
     const uint base=plan[5],len=plan[6],vector=plan[7];
-    const float factor=clip(norm);
+    const float factor=clip_h(norm,h);
     for(uint j=LID;j<len;j+=256){
         uint i=base+j;
         float g=(vector?((global const float*)plan[2])[i]:widen(((global const bf*)plan[2])[i]))*factor;
@@ -1125,5 +1167,672 @@ GROUP32 kernel void update_fp32(global const ulong *plan,global const float *nor
         }
         first[i]=m;master[i]=p;
         if(!vector)weight[i]=narrow(p);
+    }
+}
+
+// ============================================================================
+// Generalized XMX tail GEMM, 2D pad/unpad, masked CE/vocab helpers,
+// compact 128-tile AdamW, fused gated mixture, LayerNorm, GroupNorm, GELU,
+// transpose, permute3d, concat, slice, broadcast binary ops & grad accumulation.
+// ============================================================================
+
+GROUP __attribute__((reqd_work_group_size(128,1,1)))
+kernel void xmx_tail(global const bf* a, global const bf* b, global bf* out,
+                     uint m, uint k, uint n, uint op) {
+    local ushort slm_a[32 * 33];
+    local ushort slm_b[32 * 33];
+    uint n0 = get_group_id(0) * 32, m0 = get_group_id(1) * 32, batch = get_group_id(2);
+    uint lid = get_local_id(0), sg = get_sub_group_id(), lane = get_sub_group_local_id();
+    uint sg_r = sg >> 1, sg_c = sg & 1;
+    a += (size_t)batch * m * k;
+    b += (size_t)batch * k * n;
+    out += (size_t)batch * m * n;
+    float8 acc = 0.f;
+    for (uint kb = 0; kb < k; kb += 32) {
+        #pragma unroll
+        for (uint t = 0; t < 8; ++t) {
+            uint idx = lid + t * 128, r = idx >> 5, c = idx & 31;
+            uint gm = m0 + r, gk = kb + c;
+            ushort va = 0;
+            if (gm < m && gk < k)
+                va = (op == 2) ? a[(size_t)gk * m + gm] : a[(size_t)gm * k + gk];
+            slm_a[r * 33 + c] = va;
+
+            uint bk = kb + r, bn = n0 + c;
+            ushort vb = 0;
+            if (bk < k && bn < n)
+                vb = (op == 1) ? b[(size_t)bn * k + bk] : b[(size_t)bk * n + bn];
+            slm_b[r * 33 + c] = vb;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        #pragma unroll
+        for (uint step = 0; step < 2; ++step) {
+            uint ko = step * 16;
+            short8 ra;
+            #pragma unroll
+            for (uint l = 0; l < 8; ++l)
+                ra[l] = as_short(slm_a[(sg_r * 8 + l) * 33 + ko + lane]);
+            ushort16 rb;
+            #pragma unroll
+            for (uint p = 0; p < 16; ++p)
+                rb[p] = slm_b[(ko + p) * 33 + sg_c * 16 + lane];
+            acc = intel_sub_group_bf16_bf16_matrix_mad_k16(ra, as_int8(rb), acc);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    uint gn = n0 + sg_c * 16 + lane;
+    if (gn < n) {
+        #pragma unroll
+        for (uint l = 0; l < 8; ++l) {
+            uint gm = m0 + sg_r * 8 + l;
+            if (gm < m) out[(size_t)gm * n + gn] = narrow(acc[l]);
+        }
+    }
+}
+
+GROUP kernel void pad_2d(global const bf* src, global bf* dst,
+                         uint r, uint c, uint rp, uint cp, uint batches) {
+    size_t i = IDX, total = (size_t)batches * rp * cp;
+    if (i >= total) return;
+    uint b = (uint)(i / ((size_t)rp * cp));
+    size_t rem = i % ((size_t)rp * cp);
+    uint row = (uint)(rem / cp), col = (uint)(rem % cp);
+    dst[i] = (row < r && col < c) ? src[((size_t)b * r + row) * c + col] : 0;
+}
+
+GROUP kernel void unpad_2d(global const bf* src, global bf* dst,
+                           uint r, uint c, uint rp, uint cp, uint batches) {
+    size_t i = IDX, total = (size_t)batches * r * c;
+    if (i >= total) return;
+    uint b = (uint)(i / ((size_t)r * c));
+    size_t rem = i % ((size_t)r * c);
+    uint row = (uint)(rem / c), col = (uint)(rem % c);
+    dst[i] = src[((size_t)b * rp + row) * cp + col];
+}
+
+// Compact 128-element AdamW tile supporting custom beta1/beta2/eps/max_grad_norm.
+GROUP __attribute__((reqd_work_group_size(16,1,1)))
+kernel void packed_adam_cl(global bf* lo, global bf* w, global const bf* grad,
+                           global bf* first, global bf* second,
+                           global const float* norm, global const float* h,
+                           global int* tags, global bf* high) {
+    uint tile = WG, lane = LID, base = tile * 128;
+    int tag = tags[tile];
+    float scale = clip_h(norm, h);
+    uint m_bits[8], v_bits[8];
+    float p_val[8];
+    global const uchar* codes = (global const uchar*)(second + tile * 64);
+    for (uint j = 0; j < 8; ++j) {
+        uint idx = j * 16 + lane;
+        uint mu = first[base + idx], vu;
+        if (tag < 0) {
+            vu = idx < 64 ? second[tile * 64 + idx] : high[tile * 64 + (idx - 64)];
+        } else {
+            uint e = codes[idx];
+            vu = (mu & 0x807fu) | ((((uint)tag & 255u) + (e & 15u)) << 7);
+            mu = ((mu >> 8) & 127u) | ((mu & 128u) << 8) | (((((uint)tag >> 8) & 255u) + (e >> 4)) << 7);
+        }
+        uint carry = vu >> 15;
+        uint p_u32 = (((uint)w[base + idx] - carry) << 16) | (uint)lo[base + idx];
+        float p = as_float(p_u32);
+        float m = as_float(mu << 16);
+        float v = as_float((vu & 0x7fffu) << 16);
+        float g = widen(grad[base + idx]) * scale;
+        p = adamw(p, g, &m, &v, h);
+        p_val[j] = p;
+        bf w_bf = narrow(p);
+        uint new_bits = as_uint(p);
+        w[base + idx] = w_bf;
+        lo[base + idx] = (bf)(new_bits & 0xffffu);
+        uint new_carry = (((new_bits >> 16) ^ (uint)w_bf) & 1u) << 15;
+        m_bits[j] = narrow(m);
+        v_bits[j] = (uint)narrow(v) | new_carry;
+    }
+    uint min_me = 255u, max_me = 0u, min_ve = 255u, max_ve = 0u;
+    for (uint j = 0; j < 8; ++j) {
+        uint me = (m_bits[j] >> 7) & 255u, ve = (v_bits[j] >> 7) & 255u;
+        min_me = min(min_me, me); max_me = max(max_me, me);
+        min_ve = min(min_ve, ve); max_ve = max(max_ve, ve);
+    }
+    min_me = sub_group_reduce_min(min_me); max_me = sub_group_reduce_max(max_me);
+    min_ve = sub_group_reduce_min(min_ve); max_ve = sub_group_reduce_max(max_ve);
+    if ((max_me - min_me) < 16u && (max_ve - min_ve) < 16u) {
+        if (lane == 0) tags[tile] = (int)((min_me << 8) | min_ve);
+        global uchar* dst_codes = (global uchar*)(second + tile * 64);
+        for (uint j = 0; j < 8; ++j) {
+            uint idx = j * 16 + lane;
+            uint me = ((m_bits[j] >> 7) & 255u) - min_me;
+            uint ve = ((v_bits[j] >> 7) & 255u) - min_ve;
+            dst_codes[idx] = (uchar)((me << 4) | ve);
+            uint m_rot = ((m_bits[j] >> 8) | (m_bits[j] << 8)) & 0x7f80u;
+            first[base + idx] = (bf)(m_rot | (v_bits[j] & 0x807fu));
+        }
+    } else {
+        if (lane == 0) tags[tile] = -1;
+        for (uint j = 0; j < 8; ++j) {
+            uint idx = j * 16 + lane;
+            first[base + idx] = (bf)m_bits[j];
+            if (idx < 64) second[tile * 64 + idx] = (bf)v_bits[j];
+            else high[tile * 64 + (idx - 64)] = (bf)v_bits[j];
+        }
+    }
+}
+
+// Dynamic valid-target count for ignore_index < 0 across static graph replays.
+GROUP32 kernel void count_valid_labels(global const int* labels, global float* valid_info,
+                                       uint rows, uint cols, uint round_neg_bf) {
+    local int counts[256];
+    local int bads[256];
+    int valid = 0, bad = 0;
+    for (uint i = LID; i < rows; i += 256) {
+        int id = labels[i];
+        if (id >= (int)cols) bad = 1;
+        else if (id >= 0) valid += 1;
+    }
+    counts[LID] = valid;
+    bads[LID] = bad;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = 128; s; s >>= 1) {
+        if (LID < s) {
+            counts[LID] += counts[LID + s];
+            bads[LID] |= bads[LID + s];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (LID == 0) {
+        if (bads[0]) {
+            valid_info[0] = NAN;
+            valid_info[1] = NAN;
+        } else if (counts[0] == 0) {
+            valid_info[0] = 0.f;
+            valid_info[1] = 0.f;
+        } else {
+            float cnt = (float)counts[0];
+            valid_info[0] = round_neg_bf ? rounded(-1.f / cnt) : (1.f / cnt);
+            valid_info[1] = cnt;
+        }
+    }
+}
+
+GROUP kernel void token_mean_masked(global const float *rows, global const float *valid_info,
+                                    global float *dst, uint count) {
+    local float tmp[64];
+    float v = 0.f;
+    for (uint i = LID; i < count; i += 64) v += rows[i];
+    float total = reduce_block(tmp, v);
+    if (!LID) {
+        float denom = valid_info[1];
+        *dst = isnan(denom) ? NAN : (denom > 0.f ? total / denom : 0.f);
+    }
+}
+
+GROUP32 kernel void classification_masked(global const bf* y, global const int* labels,
+        global const float* valid_info, global bf* grad, global float* rows,
+        uint m, uint c, uint write_grad) {
+    local float tmp[256];
+    y += (size_t)WG * c;
+    grad += (size_t)WG * c;
+    int label = labels[WG];
+    if (label < 0) {
+        if (!LID) rows[WG] = 0.f;
+        if (write_grad) for (uint i = LID; i < c; i += 256) grad[i] = 0;
+        return;
+    }
+    if (label >= (int)c) {
+        if (!LID) rows[WG] = NAN;
+        if (write_grad) for (uint i = LID; i < c; i += 256) grad[i] = 0;
+        return;
+    }
+    float peak = -INFINITY;
+    for (uint i = LID; i < c; i += 256) peak = max(peak, widen(y[i]));
+    tmp[LID] = peak;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint step = 128; step; step /= 2) {
+        if (LID < step) tmp[LID] = max(tmp[LID], tmp[LID + step]);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    peak = tmp[0];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float s = 0;
+    for (uint i = LID; i < c; i += 256) s += exp(widen(y[i]) - peak);
+    float l = log(reduce_block(tmp, s));
+    if (!LID) rows[WG] = l - (widen(y[label]) - peak);
+    if (write_grad) {
+        float scale = valid_info[0];
+        for (uint i = LID; i < c; i += 256) {
+            float p = exp((widen(y[i]) - peak) - l);
+            grad[i] = narrow(fma(p, scale, i == (uint)label ? -scale : 0.f));
+        }
+    }
+}
+
+GROUP32 kernel void mean_loss_masked(global const float* partial, global const float* valid_info,
+                                     global float* dst, uint groups) {
+    local float tmp[1024];
+    float sum = ordered_sum(partial, groups, tmp);
+    if (!LID) {
+        float denom = valid_info[1];
+        *dst = isnan(denom) ? NAN : (denom > 0.f ? sum * (1.f / denom) : 0.f);
+    }
+}
+
+GROUP32 kernel void mse_eval(global const bf* y, global const float* target,
+                             global float* partial, uint n) {
+    local float tmp[1024];
+    float4 s = 0.f;
+    uint i = IDX;
+    for (; i < n / 4; i += get_global_size(0)) {
+        ushort4 a = vload4(i, y);
+        float4 v = as_float4(convert_uint4(a) << 16);
+        float4 err = v - vload4(i, target);
+        s += err * err;
+    }
+    if (IDX < n % 4) {
+        i = n - n % 4 + IDX;
+        float err = widen(y[i]) - target[i];
+        s.s0 += err * err;
+    }
+    float local_sum = ((s.x + s.y) + s.z) + s.w;
+    float sum = mean_tile(local_sum, tmp);
+    if (!LID) partial[WG] = sum;
+}
+
+// Generalized XMX fused projected mixture (arbitrary stream count & rank, zero wide tensor).
+GROUP __attribute__((reqd_work_group_size(16,1,1)))
+kernel void gated_mix_fwd(global const bf* low, global const bf* up, global const bf* x,
+                          global bf* y, uint rows, uint k, uint width, uint streams) {
+    uint col0 = get_group_id(0) * 16, row0 = get_group_id(1) * 8, lane = LID;
+    float8 total = 0.f;
+    uint x_cols = streams * width;
+    for (uint st = 0; st < streams; ++st) {
+        uint up_row = st * width + col0 + lane;
+        float8 acc = 0.f;
+        for (uint j = 0; j < k; j += 16) {
+            short8 a;
+            #pragma unroll
+            for (uint r = 0; r < 8; ++r) a[r] = as_short(low[(row0 + r) * k + j + lane]);
+            int8 b = as_int8(vload16(0, up + (size_t)up_row * k + j));
+            acc = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, acc);
+        }
+        #pragma unroll
+        for (uint r = 0; r < 8; ++r) {
+            float logit = widen(narrow(acc[r]));
+            float s = sigmoid_bf(logit);
+            float xv = widen(x[(size_t)(row0 + r) * x_cols + up_row]);
+            total[r] += rounded(xv * s);
+        }
+    }
+    float inv_s = 1.f / (float)streams;
+    #pragma unroll
+    for (uint r = 0; r < 8; ++r)
+        y[(size_t)(row0 + r) * width + col0 + lane] = narrow(total[r] * inv_s);
+}
+
+GROUP __attribute__((reqd_work_group_size(16,1,1)))
+kernel void gated_mix_bwd(global const bf* low, global const bf* up, global const bf* x,
+                          global const bf* dy, global bf* dx, global bf* dz,
+                          uint rows, uint k, uint width, uint streams) {
+    uint col0 = get_group_id(0) * 16, row0 = get_group_id(1) * 8, lane = LID;
+    uint x_cols = streams * width;
+    float d_scaled[8];
+    #pragma unroll
+    for (uint r = 0; r < 8; ++r)
+        d_scaled[r] = rounded(widen(dy[(size_t)(row0 + r) * width + col0 + lane]) / (float)streams);
+    for (uint st = 0; st < streams; ++st) {
+        uint up_row = st * width + col0 + lane;
+        float8 acc = 0.f;
+        for (uint j = 0; j < k; j += 16) {
+            short8 a;
+            #pragma unroll
+            for (uint r = 0; r < 8; ++r) a[r] = as_short(low[(row0 + r) * k + j + lane]);
+            int8 b = as_int8(vload16(0, up + (size_t)up_row * k + j));
+            acc = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, acc);
+        }
+        #pragma unroll
+        for (uint r = 0; r < 8; ++r) {
+            size_t pos = (size_t)(row0 + r) * x_cols + up_row;
+            float logit = widen(narrow(acc[r]));
+            float s = sigmoid_bf(logit);
+            dx[pos] = narrow(d_scaled[r] * s);
+            dz[pos] = narrow(sigmoid_adj(rounded(d_scaled[r] * widen(x[pos])), s));
+        }
+    }
+}
+
+// LayerNorm (row or group-within-row mean + variance normalization with FP32 gamma & beta).
+GROUP32 kernel void layer_norm_fwd(global const bf* x, global const float* gamma, global const float* beta,
+                                   global bf* y, global float* mean, global float* inv,
+                                   uint rows, uint cols, uint g, float eps) {
+    uint r = IDX / 32, lane = IDX % 32;
+    if (r >= rows) return;
+    global const bf* xr = x + (size_t)r * g;
+    global bf* yr = y + (size_t)r * g;
+    float sum = 0.f;
+    for (uint j = lane; j < g; j += 32) sum += widen(xr[j]);
+    float mu = adjacent32(sum) * (1.f / (float)g);
+    float vsum = 0.f;
+    for (uint j = lane; j < g; j += 32) {
+        float d = widen(xr[j]) - mu;
+        vsum = fma(d, d, vsum);
+    }
+    float rstd = rsqrt(adjacent32(vsum) * (1.f / (float)g) + eps);
+    if (!lane) { mean[r] = mu; inv[r] = rstd; }
+    uint c0 = ((size_t)r * g) % cols;
+    for (uint j = lane; j < g; j += 32) {
+        float nrm = (widen(xr[j]) - mu) * rstd;
+        yr[j] = narrow(fma(nrm, gamma[c0 + j], beta[c0 + j]));
+    }
+}
+
+GROUP32 kernel void layer_norm_bwd_dx(global const bf* x, global const bf* dy, global const float* gamma,
+                                      global const float* mean, global const float* inv, global bf* dx,
+                                      uint rows, uint cols, uint g, uint accum) {
+    uint r = IDX / 32, lane = IDX % 32;
+    if (r >= rows) return;
+    global const bf* xr = x + (size_t)r * g;
+    global const bf* dyr = dy + (size_t)r * g;
+    global bf* dxr = dx + (size_t)r * g;
+    float mu = mean[r], rstd = inv[r];
+    uint c0 = ((size_t)r * g) % cols;
+    float s1 = 0.f, s2 = 0.f;
+    for (uint j = lane; j < g; j += 32) {
+        float dy_g = widen(dyr[j]) * gamma[c0 + j];
+        float x_hat = (widen(xr[j]) - mu) * rstd;
+        s1 += dy_g;
+        s2 = fma(dy_g, x_hat, s2);
+    }
+    float m1 = adjacent32(s1) * (1.f / (float)g);
+    float m2 = adjacent32(s2) * (1.f / (float)g);
+    for (uint j = lane; j < g; j += 32) {
+        float dy_g = widen(dyr[j]) * gamma[c0 + j];
+        float x_hat = (widen(xr[j]) - mu) * rstd;
+        float val = (dy_g - m1 - x_hat * m2) * rstd;
+        dxr[j] = accum ? narrow(widen(dxr[j]) + rounded(val)) : narrow(val);
+    }
+}
+
+GROUP kernel void layer_norm_bwd_wb(global const bf* x, global const bf* dy,
+                                    global const float* mean, global const float* inv,
+                                    global float* dgamma, global float* dbeta,
+                                    uint x_rows, uint cols, uint g, uint add_g, uint add_b) {
+    uint c = IDX;
+    if (c >= cols) return;
+    uint ng = cols / g, grp = c / g;
+    float dg = 0.f, db = 0.f;
+    for (uint r = 0; r < x_rows; ++r) {
+        uint stat_idx = r * ng + grp;
+        size_t pos = (size_t)r * cols + c;
+        float d = widen(dy[pos]);
+        float x_hat = (widen(x[pos]) - mean[stat_idx]) * inv[stat_idx];
+        dg = fma(d, x_hat, dg);
+        db += d;
+    }
+    dgamma[c] = add_g ? dgamma[c] + dg : dg;
+    dbeta[c] = add_b ? dbeta[c] + db : db;
+}
+
+// GroupNorm on NHWC flattened [batches * spatial, cols], normalizing each (batch, group).
+GROUP32 kernel void group_norm_fwd(global const bf* x, global const float* gamma, global const float* beta,
+                                   global bf* y, global float* mean, global float* inv,
+                                   uint batches, uint spatial, uint cols, uint groups, float eps) {
+    local float scratch[256];
+    uint bg = WG;
+    if (bg >= batches * groups) return;
+    uint b = bg / groups, grp = bg % groups, cg = cols / groups;
+    uint elems = spatial * cg;
+    global const bf* xb = x + (size_t)b * spatial * cols + grp * cg;
+    global bf* yb = y + (size_t)b * spatial * cols + grp * cg;
+    float sum = 0.f;
+    for (uint i = LID; i < elems; i += 256) {
+        uint p = i / cg, ch = i % cg;
+        sum += widen(xb[(size_t)p * cols + ch]);
+    }
+    float mu = reduce_block(scratch, sum) / (float)elems;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float vsum = 0.f;
+    for (uint i = LID; i < elems; i += 256) {
+        uint p = i / cg, ch = i % cg;
+        float d = widen(xb[(size_t)p * cols + ch]) - mu;
+        vsum = fma(d, d, vsum);
+    }
+    float rstd = rsqrt(reduce_block(scratch, vsum) / (float)elems + eps);
+    if (!LID) { mean[bg] = mu; inv[bg] = rstd; }
+    for (uint i = LID; i < elems; i += 256) {
+        uint p = i / cg, ch = i % cg, full_c = grp * cg + ch;
+        float x_hat = (widen(xb[(size_t)p * cols + ch]) - mu) * rstd;
+        yb[(size_t)p * cols + ch] = narrow(fma(x_hat, gamma[full_c], beta[full_c]));
+    }
+}
+
+GROUP32 kernel void group_norm_bwd_dx(global const bf* x, global const bf* dy, global const float* gamma,
+                                      global const float* mean, global const float* inv, global bf* dx,
+                                      uint batches, uint spatial, uint cols, uint groups, uint accum) {
+    local float scratch[256];
+    uint bg = WG;
+    if (bg >= batches * groups) return;
+    uint b = bg / groups, grp = bg % groups, cg = cols / groups, elems = spatial * cg;
+    global const bf* xb = x + (size_t)b * spatial * cols + grp * cg;
+    global const bf* dyb = dy + (size_t)b * spatial * cols + grp * cg;
+    global bf* dxb = dx + (size_t)b * spatial * cols + grp * cg;
+    float mu = mean[bg], rstd = inv[bg];
+    float s1 = 0.f, s2 = 0.f;
+    for (uint i = LID; i < elems; i += 256) {
+        uint p = i / cg, ch = i % cg, full_c = grp * cg + ch;
+        float dy_g = widen(dyb[(size_t)p * cols + ch]) * gamma[full_c];
+        float x_hat = (widen(xb[(size_t)p * cols + ch]) - mu) * rstd;
+        s1 += dy_g;
+        s2 = fma(dy_g, x_hat, s2);
+    }
+    float m1 = reduce_block(scratch, s1) / (float)elems;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float m2 = reduce_block(scratch, s2) / (float)elems;
+    for (uint i = LID; i < elems; i += 256) {
+        uint p = i / cg, ch = i % cg, full_c = grp * cg + ch;
+        size_t off = (size_t)p * cols + ch;
+        float dy_g = widen(dyb[off]) * gamma[full_c];
+        float x_hat = (widen(xb[off]) - mu) * rstd;
+        float val = (dy_g - m1 - x_hat * m2) * rstd;
+        dxb[off] = accum ? narrow(widen(dxb[off]) + rounded(val)) : narrow(val);
+    }
+}
+
+GROUP kernel void group_norm_bwd_wb(global const bf* x, global const bf* dy,
+                                    global const float* mean, global const float* inv,
+                                    global float* dgamma, global float* dbeta,
+                                    uint batches, uint spatial, uint cols, uint groups,
+                                    uint add_g, uint add_b) {
+    uint c = IDX;
+    if (c >= cols) return;
+    uint cg = cols / groups, grp = c / cg;
+    float dg = 0.f, db = 0.f;
+    for (uint b = 0; b < batches; ++b) {
+        float mu = mean[b * groups + grp], rstd = inv[b * groups + grp];
+        size_t base = (size_t)b * spatial * cols + c;
+        for (uint p = 0; p < spatial; ++p) {
+            float d = widen(dy[base + (size_t)p * cols]);
+            float x_hat = (widen(x[base + (size_t)p * cols]) - mu) * rstd;
+            dg = fma(d, x_hat, dg);
+            db += d;
+        }
+    }
+    dgamma[c] = add_g ? dgamma[c] + dg : dg;
+    dbeta[c] = add_b ? dbeta[c] + db : db;
+}
+
+// GELU (exact erf and tanh approximation) forward & backward.
+GROUP kernel void gelu_fwd(global const bf* x, global bf* y, uint n, uint approx) {
+    uint i = IDX;
+    if (i >= n) return;
+    float v = widen(x[i]);
+    if (approx) {
+        float u = 0.7978845608028654f * (v + 0.044715f * v * v * v);
+        y[i] = narrow(0.5f * v * (1.f + tanh(u)));
+    } else {
+        y[i] = narrow(0.5f * v * (1.f + erf(v * 0.7071067811865475f)));
+    }
+}
+
+GROUP kernel void gelu_bwd(global const bf* x, global const bf* dy, global bf* dx,
+                           uint n, uint approx, uint accum) {
+    uint i = IDX;
+    if (i >= n) return;
+    float v = widen(x[i]), d = widen(dy[i]), grad;
+    if (approx) {
+        float v2 = v * v;
+        float u = 0.7978845608028654f * (v + 0.044715f * v * v2);
+        float th = tanh(u);
+        float sech2 = 1.f - th * th;
+        float du = 0.7978845608028654f * (1.f + 0.134145f * v2);
+        grad = d * (0.5f * (1.f + th) + 0.5f * v * sech2 * du);
+    } else {
+        float cdf = 0.5f * (1.f + erf(v * 0.7071067811865475f));
+        float pdf = 0.3989422804014327f * exp(-0.5f * v * v);
+        grad = d * (cdf + v * pdf);
+    }
+    dx[i] = accum ? narrow(widen(dx[i]) + rounded(grad)) : narrow(grad);
+}
+
+// Tiled SLM bank-conflict-free 2D batched transpose: [batches, rows, cols] -> [batches, cols, rows]
+GROUP __attribute__((reqd_work_group_size(256,1,1)))
+kernel void transpose_2d(global const bf* src, global bf* dst,
+                         uint rows, uint cols, uint batches, uint accum) {
+    local ushort tile[16][17];
+    uint lx = LID & 15, ly = LID >> 4;
+    uint c0 = get_group_id(0) * 16, r0 = get_group_id(1) * 16, b = get_group_id(2);
+    src += (size_t)b * rows * cols;
+    dst += (size_t)b * rows * cols;
+    if (r0 + ly < rows && c0 + lx < cols)
+        tile[ly][lx] = src[(size_t)(r0 + ly) * cols + (c0 + lx)];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    uint dr = c0 + ly, dc = r0 + lx;
+    if (dr < cols && dc < rows) {
+        ushort val = tile[lx][ly];
+        size_t pos = (size_t)dr * rows + dc;
+        dst[pos] = accum ? narrow(widen(dst[pos]) + widen(val)) : val;
+    }
+}
+
+GROUP kernel void permute_3d(global const bf* src, global bf* dst, uint total,
+                             uint d0, uint d1, uint d2, uint p0, uint p1, uint p2, uint accum) {
+    uint i = IDX;
+    if (i >= total) return;
+    uint dims[3] = {d0, d1, d2};
+    uint od1 = dims[p1], od2 = dims[p2];
+    uint o0 = i / (od1 * od2), rem = i % (od1 * od2);
+    uint o1 = rem / od2, o2 = rem % od2;
+    uint idx[3];
+    idx[p0] = o0; idx[p1] = o1; idx[p2] = o2;
+    ushort val = src[((size_t)idx[0] * d1 + idx[1]) * d2 + idx[2]];
+    dst[i] = accum ? narrow(widen(dst[i]) + widen(val)) : val;
+}
+
+GROUP kernel void concat_axis1(global bf* a, global bf* b, global bf* y,
+                               uint total, uint ca, uint cb, uint reverse,
+                               uint accum_a, uint accum_b) {
+    uint i = IDX;
+    if (i >= total) return;
+    uint c_all = ca + cb, r = i / c_all, c = i % c_all;
+    if (!reverse) {
+        y[i] = (c < ca) ? a[(size_t)r * ca + c] : b[(size_t)r * cb + (c - ca)];
+    } else {
+        ushort dy = y[i];
+        if (c < ca) {
+            size_t pa = (size_t)r * ca + c;
+            if (accum_a == 1) a[pa] = dy;
+            else if (accum_a == 2) a[pa] = narrow(widen(a[pa]) + widen(dy));
+        } else {
+            size_t pb = (size_t)r * cb + (c - ca);
+            if (accum_b == 1) b[pb] = dy;
+            else if (accum_b == 2) b[pb] = narrow(widen(b[pb]) + widen(dy));
+        }
+    }
+}
+
+GROUP kernel void slice_2d(global const bf* src, global bf* dst, uint total_sub,
+                           uint full_cols, uint r0, uint sub_rows, uint c0, uint sub_cols,
+                           uint scatter, uint accum) {
+    uint i = IDX;
+    if (i >= total_sub) return;
+    uint sr = i / sub_cols, sc = i % sub_cols;
+    size_t full_pos = (size_t)(r0 + sr) * full_cols + (c0 + sc);
+    if (!scatter) {
+        dst[i] = src[full_pos];
+    } else {
+        ushort val = src[i];
+        dst[full_pos] = accum ? narrow(widen(dst[full_pos]) + widen(val)) : val;
+    }
+}
+
+// Elementwise add (0), sub (1), mul (2) with arbitrary 2D broadcasting ([R,C], [1,C], [R,1], [1,1]).
+GROUP kernel void bcast_binary_fwd(global const bf* a, global const bf* b, global bf* y,
+                                   uint out_r, uint out_c, uint ar, uint ac, uint br, uint bc,
+                                   uint op_code) {
+    size_t i = IDX, total = (size_t)out_r * out_c;
+    if (i >= total) return;
+    uint r = (uint)(i / out_c), c = (uint)(i % out_c);
+    float va = widen(a[(size_t)(ar == 1 ? 0 : r) * ac + (ac == 1 ? 0 : c)]);
+    float vb = widen(b[(size_t)(br == 1 ? 0 : r) * bc + (bc == 1 ? 0 : c)]);
+    float res = (op_code == 0) ? (va + vb) : ((op_code == 1) ? (va - vb) : (va * vb));
+    y[i] = narrow(res);
+}
+
+GROUP kernel void bcast_binary_bwd(global const bf* a, global const bf* b, global const bf* dy,
+                                   global bf* dt, uint out_r, uint out_c,
+                                   uint ar, uint ac, uint br, uint bc,
+                                   uint op_code, uint which_arg, uint accum) {
+    uint tr = which_arg == 0 ? ar : br, tc = which_arg == 0 ? ac : bc;
+    size_t ti = IDX, t_total = (size_t)tr * tc;
+    if (ti >= t_total) return;
+    uint r_start = (tr == 1) ? 0 : (uint)(ti / tc), r_end = (tr == 1) ? out_r : (r_start + 1);
+    uint c_start = (tc == 1) ? 0 : (uint)(ti % tc), c_end = (tc == 1) ? out_c : (c_start + 1);
+    float sum = 0.f;
+    for (uint r = r_start; r < r_end; ++r) {
+        for (uint c = c_start; c < c_end; ++c) {
+            float d = widen(dy[(size_t)r * out_c + c]);
+            float term;
+            if (op_code == 0) term = d;
+            else if (op_code == 1) term = (which_arg == 0) ? d : -d;
+            else {
+                float other = (which_arg == 0)
+                    ? widen(b[(size_t)(br == 1 ? 0 : r) * bc + (bc == 1 ? 0 : c)])
+                    : widen(a[(size_t)(ar == 1 ? 0 : r) * ac + (ac == 1 ? 0 : c)]);
+                term = rounded(d * other);
+            }
+            sum += term;
+        }
+    }
+    dt[ti] = accum ? narrow(widen(dt[ti]) + rounded(sum)) : narrow(sum);
+}
+
+GROUP kernel void scale_bf(global const bf* x, global bf* y, uint n, float factor, uint accum) {
+    uint i = IDX;
+    if (i >= n) return;
+    float v = widen(x[i]) * factor;
+    y[i] = accum ? narrow(widen(y[i]) + rounded(v)) : narrow(v);
+}
+
+// Multi-microbatch FP32 gradient accumulation & averaging descriptor kernels.
+GROUP kernel void accum_grads(global const ulong* plan) {
+    plan += 4 * WG;
+    global const void* grad = (global const void*)plan[0];
+    global float* accum = (global float*)plan[1];
+    uint len = (uint)plan[2], is_vec = (uint)plan[3];
+    for (uint j = LID; j < len; j += 256) {
+        float g = is_vec ? ((global const float*)grad)[j] : widen(((global const bf*)grad)[j]);
+        accum[j] += g;
+    }
+}
+
+GROUP kernel void finalize_accum_grads(global const ulong* plan, global const float* inv_count) {
+    plan += 4 * WG;
+    global void* grad = (global void*)plan[0];
+    global float* accum = (global float*)plan[1];
+    uint len = (uint)plan[2], is_vec = (uint)plan[3];
+    float scale = *inv_count;
+    for (uint j = LID; j < len; j += 256) {
+        float avg = accum[j] * scale;
+        accum[j] = 0.f;
+        if (is_vec) ((global float*)grad)[j] = avg;
+        else ((global bf*)grad)[j] = narrow(avg);
     }
 }

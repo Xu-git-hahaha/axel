@@ -35,10 +35,13 @@ for p in "${pids[@]}"; do wait "$p"; done
 )
 objects=(build/{runtime,xmx,train,tape,vocab,hc,sequence,delta,attention,vision,ordered,triangle,forge,tn,rank,fork_nt,fork_tn,gate}.o)
 if [[ -z "${AR:-}" ]]; then
-    if command -v ar >/dev/null; then AR=ar; else AR="$("$CXX" -print-prog-name=ar)"; fi
+    if command -v ar >/dev/null 2>&1; then AR=ar
+    elif command -v x86_64-linux-gnu-ar >/dev/null 2>&1; then AR=x86_64-linux-gnu-ar
+    elif command -v gcc-ar >/dev/null 2>&1; then AR=gcc-ar
+    else AR="$("$CXX" -print-prog-name=ar)"; fi
 fi
 "$AR" rcs build/libaxel.a "${objects[@]}"
 "$CXX" "${common[@]}" -O2 -Wall -Wextra tests/gram_layout.cpp -o build/gram_layout
-for program in tests/products tests/optimizer tests/training tests/streams tests/sequence tests/vision examples/train examples/pretrain examples/resnet50; do
+for program in tests/products tests/optimizer tests/training tests/streams tests/sequence tests/vision tests/generality examples/train examples/pretrain examples/resnet50; do
     "$CXX" "${common[@]}" -O3 -Wall -Wextra "$program.cpp" build/libaxel.a -lze_loader -o "build/${program##*/}"
 done

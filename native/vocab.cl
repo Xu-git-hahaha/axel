@@ -145,3 +145,176 @@ __kernel void arc_row_small(
     volatile __local ushort8 bank[SLABS*WG];
     row_joint(x,losses,COLS,labels,weight,live_zero,out,bank,20);
 }
+
+__attribute__((always_inline)) inline void row_joint_masked(
+    __global const ushort *restrict x, __global float *restrict losses, int COLS,
+    __global const int *restrict labels, __global const float *restrict weight_ptr,
+    uint live_zero, __global output_words *restrict out,
+    volatile __local ushort8 *bank, const int keep, const int write_grad) {
+    const int id=get_local_id(0);
+    const int row=get_group_id(0);
+    const int label=labels[row];
+    if(label<0) {
+        if(id==0)losses[row]=0.f;
+        if(write_grad) {
+            __global uint4 *dest=(__global uint4*)(out+row*(COLS/8));
+            for(int i=id;i<COLS/8;i+=WG)dest[i]=(uint4)(0u);
+        }
+        return;
+    }
+    if(!write_grad) {
+        __global const ushort *a=x+row*COLS;
+        float maxv=-FLT_MAX;
+        for(int i=id*8;i<COLS;i+=WG*8) {
+            const float8 v=intel_convert_as_bfloat168_float8(vload8(0,a+i));
+            for(int k=0;k<8;k++)maxv=fmax(maxv,v[k]);
+        }
+        maxv=work_group_reduce_max(maxv);
+        float z=0.f;
+        for(int i=id*8;i<COLS;i+=WG*8) {
+            const float8 p=exp(intel_convert_as_bfloat168_float8(vload8(0,a+i))-maxv);
+            for(int k=0;k<8;k++)z+=p[k];
+        }
+        z=work_group_reduce_add(z);
+        if(id==0) {
+            if(label>=COLS)losses[row]=NAN;
+            else {
+                float score=as_float((uint)a[label]<<16);
+                ushort bits=intel_convert_bfloat16_as_ushort((score-maxv)-log(z));
+                losses[row]=-as_float((uint)bits<<16);
+            }
+        }
+        return;
+    }
+    row_joint(x,losses,COLS,labels,weight_ptr[0],live_zero,out,bank,keep);
+}
+
+__attribute__((intel_reqd_sub_group_size(SG)))
+__attribute__((reqd_work_group_size(WG,1,1)))
+__kernel void arc_row_wide_masked(
+    __global const ushort *restrict x, __global float *restrict losses, int COLS,
+    __global const int *restrict labels, __global const float *restrict weight_ptr,
+    uint live_zero, __global output_words *restrict out, uint write_grad) {
+    volatile __local ushort8 bank[SLABS*WG];
+    row_joint_masked(x,losses,COLS,labels,weight_ptr,live_zero,out,bank,24,(int)write_grad);
+}
+
+__attribute__((intel_reqd_sub_group_size(SG)))
+__attribute__((reqd_work_group_size(WG,1,1)))
+__kernel void arc_row_small_masked(
+    __global const ushort *restrict x, __global float *restrict losses, int COLS,
+    __global const int *restrict labels, __global const float *restrict weight_ptr,
+    uint live_zero, __global output_words *restrict out, uint write_grad) {
+    volatile __local ushort8 bank[SLABS*WG];
+    row_joint_masked(x,losses,COLS,labels,weight_ptr,live_zero,out,bank,20,(int)write_grad);
+}
+
+// Generalized register-resident vocabulary cross-entropy for arbitrary COLS >= 1
+// (including 32k/50k/128k/152k vocabularies and non-multiples-of-8 tails).
+__attribute__((intel_reqd_sub_group_size(SG)))
+__attribute__((reqd_work_group_size(WG,1,1)))
+__kernel void arc_row_general(
+    __global const ushort *restrict x, __global float *restrict losses, int COLS,
+    __global const int *restrict labels, __global const float *restrict weight_ptr,
+    __global ushort *restrict out, uint write_grad) {
+    const int id=get_local_id(0);
+    const int row=get_group_id(0);
+    const int label=labels[row];
+    __global const ushort *a=x+(size_t)row*COLS;
+    __global ushort *dest=out+(size_t)row*COLS;
+    if(label<0) {
+        if(id==0)losses[row]=0.f;
+        if(write_grad) {
+            int vecs=COLS/8;
+            for(int i=id;i<vecs;i+=WG)vstore8((ushort8)0,i,dest);
+            for(int i=vecs*8+id;i<COLS;i+=WG)dest[i]=0;
+        }
+        return;
+    }
+    if(COLS%8==0 && COLS<=MAX_KEEP*WG*8) {
+        uint4 retained[MAX_KEEP];
+        float maxv=-FLT_MAX;
+        int strips=(COLS+WG*8-1)/(WG*8);
+        for(int j=0;j<strips;++j) {
+            int col=j*WG*8+id*8;
+            if(col<COLS) {
+                ushort8 r=vload8(0,a+col);
+                retained[j]=as_uint4(r);
+                float8 v=intel_convert_as_bfloat168_float8(r);
+                for(int k=0;k<8;++k)maxv=fmax(maxv,v[k]);
+            }
+        }
+        maxv=work_group_reduce_max(maxv);
+        float z=0.f;
+        for(int j=0;j<strips;++j) {
+            int col=j*WG*8+id*8;
+            if(col<COLS) {
+                float8 v=intel_convert_as_bfloat168_float8(as_ushort8(retained[j]));
+                float8 p=exp(v-maxv);
+                for(int k=0;k<8;++k)z+=p[k];
+            }
+        }
+        z=work_group_reduce_add(z);
+        float l=log(z);
+        if(id==0) {
+            if(label>=COLS)losses[row]=NAN;
+            else {
+                float score=as_float((uint)a[label]<<16);
+                ushort bits=intel_convert_bfloat16_as_ushort((score-maxv)-l);
+                losses[row]=-as_float((uint)bits<<16);
+            }
+        }
+        if(write_grad) {
+            float weight=weight_ptr[0];
+            __global output_words *pdest=(__global output_words*)dest;
+            for(int j=0;j<strips;++j) {
+                int col=j*WG*8+id*8;
+                if(col<COLS)write_vjp(as_ushort8(retained[j]),col,maxv,l,weight,label,pdest);
+            }
+        }
+        return;
+    }
+    // Arbitrary width / unaligned tail fallback.
+    float maxv=-FLT_MAX;
+    int vec8=COLS&~7;
+    for(int i=id*8;i<vec8;i+=WG*8) {
+        float8 v=intel_convert_as_bfloat168_float8(vload8(0,a+i));
+        for(int k=0;k<8;++k)maxv=fmax(maxv,v[k]);
+    }
+    for(int i=vec8+id;i<COLS;i+=WG)maxv=fmax(maxv,as_float((uint)a[i]<<16));
+    maxv=work_group_reduce_max(maxv);
+    float z=0.f;
+    for(int i=id*8;i<vec8;i+=WG*8) {
+        float8 p=exp(intel_convert_as_bfloat168_float8(vload8(0,a+i))-maxv);
+        for(int k=0;k<8;++k)z+=p[k];
+    }
+    for(int i=vec8+id;i<COLS;i+=WG)z+=exp(as_float((uint)a[i]<<16)-maxv);
+    z=work_group_reduce_add(z);
+    float l=log(z);
+    if(id==0) {
+        if(label>=COLS)losses[row]=NAN;
+        else {
+            float score=as_float((uint)a[label]<<16);
+            ushort bits=intel_convert_bfloat16_as_ushort((score-maxv)-l);
+            losses[row]=-as_float((uint)bits<<16);
+        }
+    }
+    if(write_grad) {
+        float weight=weight_ptr[0];
+        for(int i=id*8;i<vec8;i+=WG*8) {
+            float8 raw=intel_convert_as_bfloat168_float8(vload8(0,a+i));
+            ushort8 bits=rne((raw-maxv)-l);
+            float8 p=exp(intel_convert_as_bfloat168_float8(bits));
+            int8 index=(int8)(0,1,2,3,4,5,6,7)+i;
+            float8 val=select((float8)(0.f),(float8)(weight),index==label);
+            vstore8(rne(fma(-p,(float8)(weight),val)),0,dest+i);
+        }
+        for(int i=vec8+id;i<COLS;i+=WG) {
+            float raw=as_float((uint)a[i]<<16);
+            ushort bits=intel_convert_bfloat16_as_ushort((raw-maxv)-l);
+            float p=exp(as_float((uint)bits<<16));
+            float val=(i==label)?weight:0.f;
+            dest[i]=intel_convert_bfloat16_as_ushort(fma(-p,weight,val));
+        }
+    }
+}

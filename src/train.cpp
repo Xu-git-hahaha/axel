@@ -13,16 +13,46 @@ std::vector<uint8_t> generate_short(int,int);
 
 namespace axel {
 int reduction_planes(Op,int,int,int,int);
-std::array<float,4> Options::schedule(int step) const {
+double Options::learning_rate(int step,double lr_override) const {
     if(step<1 || warmup<0 || !(lr>0) || !(decay>=0) || !std::isfinite(lr+decay))
         throw std::invalid_argument("Invalid training schedule");
+    if(!(beta1>=0.0 && beta1<1.0) || !(beta2>=0.0 && beta2<1.0) ||
+       !(eps>0.0 && std::isfinite(eps)) || !std::isfinite(max_grad_norm) || grad_accum_steps<1)
+        throw std::invalid_argument("Invalid optimizer hyperparameters");
+    if(lr_schedule==Schedule::Cosine && (!(min_lr>=0.0 && min_lr<=lr) || !std::isfinite(min_lr)))
+        throw std::invalid_argument("Invalid cosine schedule bounds");
     if(algorithm==Algorithm::SGD && !(momentum>=0.f && momentum<1.f))
         throw std::invalid_argument("SGD momentum must be in [0,1)");
     if((fp32_state && algorithm==Algorithm::Muon) || (compact && (fp32_state || algorithm==Algorithm::SGD)))
         throw std::invalid_argument("Incompatible optimizer state layout");
-    double rate=lr*(warmup?std::min(1.,double(step)/warmup):1.);
-    return {float(1-rate*decay),float(rate/(1-std::pow(.9,step))),
-            float(1./std::sqrt(1.-std::pow(.95,step))),float(rate)};
+    if(lr_override>=0.0) {
+        if(!std::isfinite(lr_override))throw std::invalid_argument("Nonfinite learning-rate override");
+        return lr_override;
+    }
+    if(warmup>0 && step<warmup)return lr*(double(step)/warmup);
+    if(lr_schedule==Schedule::Cosine && total_steps>warmup) {
+        double progress=std::clamp(double(step-warmup)/double(total_steps-warmup),0.0,1.0);
+        return min_lr+0.5*(lr-min_lr)*(1.0+std::cos(3.14159265358979323846*progress));
+    }
+    return lr*(warmup?std::min(1.,double(step)/warmup):1.);
+}
+std::array<float,4> Options::schedule(int step) const {
+    double rate=learning_rate(step);
+    return {float(1-rate*decay),float(rate/(1-std::pow(beta1,step))),
+            float(1./std::sqrt(1.-std::pow(beta2,step))),float(rate)};
+}
+std::array<float,10> Options::coefficients(int step,double lr_override) const {
+    double rate=learning_rate(step,lr_override);
+    return {float(1-rate*decay),
+            float(rate/(1-std::pow(beta1,step))),
+            float(1./std::sqrt(1.-std::pow(beta2,step))),
+            float(rate),
+            float(1.0-beta1),
+            float(1.0-beta2),
+            float(beta2),
+            float(eps),
+            max_grad_norm,
+            default_hyperparams()?1.f:0.f};
 }
 void Ops::mm(Op op,int m,int k,int n,const BF16* a,const BF16* b,BF16* out,int batches) {
     if(std::min({m,k,n,batches})<=0 ||
@@ -46,12 +76,15 @@ void Ops::mm(Op op,int m,int k,int n,const BF16* a,const BF16* b,BF16* out,int b
         dispatch("striped_finish",64,{divup(m*n*batches,64)},tmp,out,m,batches);
         return;
     }
-    if(op==Op::NT && m==n && m<=16 && k==1536 && batches==30) {
-        uint32_t parts=4;
-        auto tmp=graph.temporary<float>(0,size_t(batches)*m*m*parts);
-        dispatch("short_gram",16,{divup(m,8),parts,uint32_t(batches)},a,b,tmp,m,k,parts);
-        dispatch("finish_planes",256,{divup(batches*m*n,256)},tmp,out,batches*m,n,n,parts);
-        return;
+    if(op==Op::NT && m==n && m<=16 && k>=256 && k%16==0 && batches>=1) {
+        uint32_t parts=(k%64==0 && batches*divup(m,8)<graph.device().xe_cores()*4)?4u:(k%32==0?2u:1u);
+        if(k==1536 && batches==30)parts=4u;
+        if(parts>1) {
+            auto tmp=graph.temporary<float>(0,size_t(batches)*m*m*parts);
+            dispatch("short_gram",16,{divup(m,8),parts,uint32_t(batches)},a,b,tmp,m,k,parts);
+            dispatch("finish_planes",256,{divup(batches*m*n,256)},tmp,out,batches*m,n,n,parts);
+            return;
+        }
     }
     if(op==Op::NN && m<=16 && k<=16 && batches>1) {
         dispatch("short_batched",16,{divup(n,16),divup(m,8),uint32_t(batches)},a,b,out,m,k,n);
@@ -66,14 +99,58 @@ void Ops::mm(Op op,int m,int k,int n,const BF16* a,const BF16* b,BF16* out,int b
     if(m%32==0 && n%32==0 && k%32==0 &&
        std::max({m,k,n})<=(1<<20) && !((uintptr_t(a)|uintptr_t(b)|uintptr_t(out))&63)) {
         if(op==Op::TN && batches>1) {
-            auto product=xmx(graph.device(),op,m,k,n);
-            for(int j=0;j<batches;++j)product.append(graph,a+j*m*k,b+j*k*n,out+j*m*n);
+            auto product=xmx(graph.device(),op,m,k,n,1,autotune);
+            for(int j=0;j<batches;++j)product.append(graph,a+size_t(j)*m*k,b+size_t(j)*k*n,out+size_t(j)*m*n);
         } else {
-            xmx(graph.device(),op,m,k,n,batches).append(graph,a,b,out);
+            xmx(graph.device(),op,m,k,n,batches,autotune).append(graph,a,b,out);
         }
-    } else {
-        dispatch("gemm",128,{divup(m*n,128),uint32_t(batches)},a,b,out,m,k,n,int(op));
+        return;
     }
+    // Large unaligned contractions selectively pad only unaligned operands to 32-element
+    // boundaries and run the full 256-GRF 2D-block-prefetch nGEN XMX generator.
+    int mp=(m+31)&~31, kp=(k+31)&~31, np=(n+31)&~31;
+    if(int64_t(m)*k*n*batches>=(1LL<<24) && std::max({mp,kp,np})<=(1<<20) &&
+       int64_t(mp)*kp<=INT32_MAX/batches && int64_t(kp)*np<=INT32_MAX/batches &&
+       int64_t(mp)*np<=INT32_MAX/batches) {
+        int ar=(op==Op::TN)?k:m, ac=(op==Op::TN)?m:k;
+        int arp=(op==Op::TN)?kp:mp, acp=(op==Op::TN)?mp:kp;
+        int br=(op==Op::NT)?n:k, bc=(op==Op::NT)?k:n;
+        int brp=(op==Op::NT)?np:kp, bcp=(op==Op::NT)?kp:np;
+        const BF16* ap=a;
+        const BF16* bp=b;
+        if(ar!=arp || ac!=acp || (uintptr_t(a)&63)) {
+            size_t total=size_t(batches)*arp*acp;
+            auto buf=graph.temporary<BF16>(60,total);
+            dispatch("pad_2d",256,{divup(uint32_t(total),256u)},a,buf,
+                     uint32_t(ar),uint32_t(ac),uint32_t(arp),uint32_t(acp),uint32_t(batches));
+            ap=buf;
+        }
+        if(br!=brp || bc!=bcp || (uintptr_t(b)&63)) {
+            size_t total=size_t(batches)*brp*bcp;
+            auto buf=graph.temporary<BF16>(61,total);
+            dispatch("pad_2d",256,{divup(uint32_t(total),256u)},b,buf,
+                     uint32_t(br),uint32_t(bc),uint32_t(brp),uint32_t(bcp),uint32_t(batches));
+            bp=buf;
+        }
+        bool need_c=(m!=mp || n!=np || (uintptr_t(out)&63));
+        BF16* cp=need_c?graph.temporary<BF16>(62,size_t(batches)*mp*np):out;
+        if(op==Op::TN && batches>1) {
+            auto product=xmx(graph.device(),op,mp,kp,np,1,autotune);
+            for(int j=0;j<batches;++j)
+                product.append(graph,ap+size_t(j)*mp*kp,bp+size_t(j)*kp*np,cp+size_t(j)*mp*np);
+        } else {
+            xmx(graph.device(),op,mp,kp,np,batches,autotune).append(graph,ap,bp,cp);
+        }
+        if(need_c) {
+            size_t total=size_t(batches)*m*n;
+            dispatch("unpad_2d",256,{divup(uint32_t(total),256u)},cp,out,
+                     uint32_t(m),uint32_t(n),uint32_t(mp),uint32_t(np),uint32_t(batches));
+        }
+        return;
+    }
+    // Direct SLM-tiled hardware XMX DPAS kernel for all remaining unaligned/small matrices.
+    dispatch("xmx_tail",128,{divup(uint32_t(n),32u),divup(uint32_t(m),32u),uint32_t(batches)},
+             a,b,out,uint32_t(m),uint32_t(k),uint32_t(n),uint32_t(op));
 }
 
 // A single SIMD group owns each pair of mirrored tiles. Evaluate the
@@ -111,6 +188,7 @@ void Ops::gram(const BF16* x,BF16* g,BF16* polynomial,int r,int c,int count) {
             if(!table.first) {
                 auto coords=tile.coordinates();
                 auto ptr=dev.array<uint32_t>(coords.size());
+                graph.adopt(ptr);
                 dev.transfer(ptr,coords.data(),coords.size()*sizeof(uint32_t));
                 table={ptr,uint32_t(coords.size()/tile.entries_per_group())};
             }
@@ -127,41 +205,61 @@ void Ops::gram(const BF16* x,BF16* g,BF16* polynomial,int r,int c,int count) {
 }
 
 Optimizer::Optimizer(Device& dev,Options options):d(dev),opts(options) {
-    opts.schedule(1);
-    norm=d.array<float>(1);
-    coef=d.array<float>(4);
+    if(!opts.eval_only)opts.schedule(1);
+    norm=alloc_owned<float>(1);
+    coef=alloc_owned<float>(10);
 }
-void Optimizer::prepare(int step) {
-    auto schedule=opts.schedule(step);
-    d.transfer(coef,schedule.data(),sizeof(schedule));
+Optimizer::~Optimizer() {
+    for(void* p:owned)d.free(p);
+}
+void Optimizer::prepare(int step,double lr_override) {
+    auto c=opts.coefficients(step,lr_override);
+    d.transfer(coef,c.data(),sizeof(c));
 }
 Parameter& Optimizer::add(Kind kind,int rows,int cols,const float* src) {
     if(recorded)throw std::logic_error("Parameters frozen after optimizer recording");
     if(rows<=0 || cols<=0 || rows>INT32_MAX/cols || !src)
         throw std::invalid_argument("Invalid parameter");
     size_t n=size_t(rows)*cols;
-    bool vector=kind==Kind::Vector, muon=kind==Kind::Linear && opts.algorithm==Algorithm::Muon;
+    bool vector=kind==Kind::Vector;
+    if(opts.eval_only) {
+        auto& p=params.emplace_back(Parameter{rows,cols,kind,
+            vector?alloc_owned<float>(n):nullptr,
+            vector?nullptr:alloc_owned<BF16>(n),
+            nullptr,nullptr,nullptr});
+        if(vector)d.transfer(p.master,src,n*4);
+        else {
+            std::vector<BF16> tmp(std::min<size_t>(n,1<<20));
+            for(size_t pos=0;pos<n;pos+=tmp.size()) {
+                size_t len=std::min(tmp.size(),n-pos);
+                std::transform(src+pos,src+pos+len,tmp.begin(),round_bf);
+                d.transfer(p.weight+pos,tmp.data(),len*2);
+            }
+        }
+        return p;
+    }
+    bool muon=kind==Kind::Linear && opts.algorithm==Algorithm::Muon;
     size_t bytes=n*(vector?4:2);
     bool sgd=opts.algorithm==Algorithm::SGD;
     size_t state=(sgd || opts.fp32_state)?4*n:bytes;
     bool compact=opts.compact && !vector && !muon && n%128==0;
-    auto& p=params.emplace_back(Parameter{rows,cols,kind,compact?nullptr:d.array<float>(n),
-        vector?nullptr:d.array<BF16>(n),d.alloc(bytes),d.alloc(state,compact),
-        (muon||sgd)?nullptr:d.alloc(state,compact)});
+    auto& p=params.emplace_back(Parameter{rows,cols,kind,compact?nullptr:alloc_owned<float>(n),
+        vector?nullptr:alloc_owned<BF16>(n),alloc_raw(bytes),alloc_raw(state,compact),
+        (muon||sgd)?nullptr:alloc_raw(state,compact)});
     p.fp32_state=sgd || opts.fp32_state;
     d.zero(p.moment,state);
     if(p.variance)d.zero(p.variance,state);
     if(compact) {
-        p.low=static_cast<BF16*>(d.alloc(bytes,true));
+        p.low=static_cast<BF16*>(alloc_raw(bytes,true));
         if(n%Parameter::radix_tile==0) {
             size_t blocks=n/Parameter::radix_tile;
-            p.tags=d.array<int32_t>(blocks);
+            p.tags=alloc_owned<int32_t>(blocks);
             // Both exponents start at zero. The signed first-moment
             // exponent is stored relative to half the variance exponent.
             std::vector<uint32_t> fill(blocks,(4<<17)|(320<<8));
             d.transfer(p.tags,fill.data(),blocks*4);
         } else {
-            p.tags=d.array<int32_t>(n/128);
+            p.tags=alloc_owned<int32_t>(n/128);
             d.zero(p.tags,n/128*sizeof(int32_t));
         }
     } else d.transfer(p.master,src,n*4);
@@ -290,7 +388,7 @@ void Optimizer::plan_norm() {
     size_t total=0;
     for(auto& p:params)total+=divup(p.size(),2048);
     if(total>UINT32_MAX || !total)throw std::invalid_argument("Invalid norm workspace");
-    partial=d.array<float>(total);
+    partial=alloc_owned<float>(total);
     size_t pos=0;
     for(auto& p:params) {
         if(!p.vector())targets.emplace(p.grad,partial+pos);
@@ -358,7 +456,7 @@ void Optimizer::record(Graph& graph) {
     if(!partial)plan_norm();
     float* parts=partial;
     auto upload=[&](const std::vector<uint64_t>& tiles){
-        auto dst=d.array<uint64_t>(tiles.size());
+        auto dst=alloc_owned<uint64_t>(tiles.size());
         d.transfer(dst,tiles.data(),tiles.size()*sizeof(uint64_t));
         return dst;
     };
@@ -387,7 +485,7 @@ void Optimizer::record(Graph& graph) {
     if(blocks>15*1024) {
         uint32_t tiles=divup(uint32_t(blocks),1024);
         uint32_t groups=tiles<256?1:std::max(divup(tiles,256),std::min(64u,divup(tiles,16)));
-        auto intermediate=d.array<float>(groups);
+        auto intermediate=alloc_owned<float>(groups);
         ops.dispatch("large_sum",1024,{groups},parts,intermediate,uint32_t(blocks));
         ops.dispatch("finish_norm",1024,{1},intermediate,norm,groups,0.f);
     } else ops.dispatch("finish_norm",1024,{1},parts,norm,uint32_t(blocks),0.f);
@@ -427,9 +525,14 @@ void Optimizer::record(Graph& graph) {
                     uintptr_t(p.moment),uintptr_t(p.variance),uintptr_t(p.tags),uint64_t(p.size()),j});
             }
         } else if(p.tags) {
-            if(!d.loaded("packed_adam"))d.load("packed_adam",generate_adam());
-            graph.emit(d.kernel("packed_adam","arc_adam",16),{uint32_t(p.size()/128)},p.low,p.weight,p.grad,
-                       p.moment,p.variance,norm,coef,p.tags,static_cast<BF16*>(p.variance)+p.size()/2);
+            if(opts.default_hyperparams()) {
+                if(!d.loaded("packed_adam"))d.load("packed_adam",generate_adam());
+                graph.emit(d.kernel("packed_adam","arc_adam",16),{uint32_t(p.size()/128)},p.low,p.weight,p.grad,
+                           p.moment,p.variance,norm,coef,p.tags,static_cast<BF16*>(p.variance)+p.size()/2);
+            } else {
+                ops.dispatch("packed_adam_cl",16,{uint32_t(p.size()/128)},p.low,p.weight,p.grad,
+                             p.moment,p.variance,norm,coef,p.tags,static_cast<BF16*>(p.variance)+p.size()/2);
+            }
         } else if(p.size()%8==0) {
             ops.dispatch("adam_matrix8",128,{divup(p.size(),1024)},p.master,p.weight,p.grad,p.moment,p.variance,norm,coef,p.size());
         } else {
@@ -439,10 +542,10 @@ void Optimizer::record(Graph& graph) {
     submit();
     if(!vectors.empty())ops.dispatch("adam_vectors",256,{uint32_t(vectors.size()/5)},upload(vectors),norm,coef);
     if(max_n) {
-        BF16 *x=d.array<BF16>(max_n),*y=d.array<BF16>(max_n);
-        BF16 *g=d.array<BF16>(max_square),*g2=d.array<BF16>(max_square);
-        float *frob=d.array<float>(max_batch);
-        auto *dir_norm=d.array<float>(size_t(divup(max_n,1024))+max_batch);
+        BF16 *x=alloc_owned<BF16>(max_n),*y=alloc_owned<BF16>(max_n);
+        BF16 *g=alloc_owned<BF16>(max_square),*g2=alloc_owned<BF16>(max_square);
+        float *frob=alloc_owned<float>(max_batch);
+        auto *dir_norm=alloc_owned<float>(size_t(divup(max_n,1024))+max_batch);
         for(auto& [shape,bucket]:groups) {
             auto [r,c]=shape;
             int n=r*c,dim=std::min(r,c);
@@ -452,12 +555,12 @@ void Optimizer::record(Graph& graph) {
                 int count=std::min(capacity(r,c),int(bucket.size())-start);
                 for(int i=0;i<count;++i) {
                     auto& p=*bucket[start+i];
-                    if(n%1024==0) {
+                    if(n%1024==0 && opts.default_hyperparams()) {
                         if(!d.loaded("direction"))d.load("direction",generate_direction());
                         graph.emit(d.kernel("direction","arc_direction",16),{spans},
                                    p.grad,p.moment,norm,x+n*i,dir_norm+i*spans);
                     } else ops.dispatch(n%8?"direction":"direction8",128,{spans},
-                                        p.grad,p.moment,norm,x+n*i,dir_norm+i*spans,n);
+                                        p.grad,p.moment,norm,x+n*i,dir_norm+i*spans,n,coef);
                 }
                 // The reduction divides the workgroup budget between rows.
                 // Preserve this width even when replaying one row per group.
@@ -484,7 +587,7 @@ void Optimizer::record(Graph& graph) {
                             auto& p=*bucket[start+j];
                             addresses.insert(addresses.end(),{uintptr_t(p.weight),uintptr_t(p.master),0,bits});
                         }
-                        auto table=d.array<uint64_t>(addresses.size());
+                        auto table=alloc_owned<uint64_t>(addresses.size());
                         d.transfer(table,addresses.data(),addresses.size()*8);
                         Grid grid{uint32_t(c/(32*wn)),uint32_t(r/(32*wm)),uint32_t(count)};
                         graph.emit(d.kernel(key,"arc_matrix_step",16*wm*wn),grid,
