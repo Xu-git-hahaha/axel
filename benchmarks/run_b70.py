@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one 32-step Axel Native training benchmark. CSV to stdout, metadata to stderr."""
+"""Run one 32-step Axel training benchmark. CSV to stdout, metadata to stderr."""
 import argparse
 import csv
 import hashlib
@@ -42,7 +42,7 @@ def main():
     parser.add_argument("task", choices=RECIPES)
     parser.add_argument("optimizer", choices=["adamw", "sgd", "muon"])
     parser.add_argument("data", type=Path, help="CIFAR binary batch or little-endian int32 token stream")
-    parser.add_argument("--initial", help="FP32 initialization file or '-' for a pipe. Default: native seed 42")
+    parser.add_argument("--initial", help="FP32 initialization file or '-' for a pipe. Default: C++ seed 42")
     args = parser.parse_args()
     program, methods, units, unit, expected = RECIPES[args.task]
     if args.optimizer not in methods:
@@ -70,7 +70,7 @@ def main():
             cmd.append(f"/proc/self/fd/{inherited[0]}")
         elif args.initial:
             cmd.append(str(Path(args.initial).resolve(strict=True)))
-        print("Initialization:", "external FP32" if args.initial else "native seed 42", file=sys.stderr)
+        print("Initialization:", "external FP32" if args.initial else "C++ seed 42", file=sys.stderr)
         try:
             result = subprocess.run(cmd, cwd=ROOT, stdin=subprocess.DEVNULL if vision else source,
                                     stdout=subprocess.PIPE, text=True, pass_fds=inherited, check=True)

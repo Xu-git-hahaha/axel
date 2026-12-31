@@ -186,7 +186,7 @@ def main():
             require(path.read_bytes() == text.encode("utf-8"), f"{path} is out of date")
         else:
             path.write_bytes(text.encode("utf-8"))
-    print("Checked all measured steps, optimizer schedules and native replay traces.")
+    print("Checked all measured steps, optimizer schedules and Axel replay traces.")
 
 
 if __name__ == "__main__":

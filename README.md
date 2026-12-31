@@ -1,10 +1,10 @@
 ![Axel](docs/axel.svg)
 
-# Axel Native
+# Axel
 
 **Single-GPU BF16 training on Intel Arc Pro B70.** Build a fixed-shape model in C++17. Axel records the forward pass, reverse-mode gradients, clipping and parameter update into a Level Zero command list for replay.
 
-[简体中文](README.zh-CN.md) · [Download dev.17](https://github.com/Xu-git-hahaha/axel-native/releases/tag/v0.12.0-dev.17) · [Run a benchmark](benchmarks/README.md) · [Inspect the measurements](benchmarks/results/README.md)
+[简体中文](README.zh-CN.md) · [Download dev.17](https://github.com/Xu-git-hahaha/axel/releases/tag/v0.12.0-dev.17) · [Run a benchmark](benchmarks/README.md) · [Inspect the measurements](benchmarks/results/README.md)
 
 ## Training throughput
 
@@ -27,15 +27,15 @@ All 32 steps are shown without smoothing. The lower plots show the signed differ
 
 ![Qwen4 total training loss and signed difference on FineWeb](benchmarks/results/qwen4.svg)
 
-On B70, the logged loss, pre-clip gradient norm and learning rate match the prior native versions at every step for all four configurations. [Inspect the per-step CSVs](benchmarks/results/README.md) or check the artifacts locally with `python3 benchmarks/report.py --check`. This check needs only the Python standard library.
+On B70, the logged loss, pre-clip gradient norm and learning rate match earlier Axel versions at every step for all four configurations. [Inspect the per-step CSVs](benchmarks/results/README.md) or check the artifacts locally with `python3 benchmarks/report.py --check`. This check needs only the Python standard library.
 
 ## Build and run
 
 The current target is Linux x86-64 and Intel Arc Pro B70 (Xe2, device ID `0xe223`). Install an Intel GPU driver, the Level Zero headers and loader, an `ocloc` that targets the device, a C++17 compiler, Bash and `ar`. The nGEN headers are included.
 
 ```bash
-git clone https://github.com/Xu-git-hahaha/axel-native.git
-cd axel-native
+git clone https://github.com/Xu-git-hahaha/axel.git
+cd axel
 bash build.sh
 build/train adamw 6
 build/train muon 6
@@ -57,8 +57,8 @@ The [benchmark guide](benchmarks/README.md) covers inputs, initialization, optim
 - [XMX scheduling](src/xmx.cpp) selects matrix tiles from the output dimensions and reduction length. Independent gradient products can share a dispatch. Each workgroup retains the original reduction order for its output tile.
 - [Vision operations](src/vision.cpp) use NHWC data and can fuse batch normalization, a residual addition and ReLU while preserving the two BF16 rounding points.
 - [Optimizers](src/train.cpp) support AdamW, momentum SGD and Muon. Gradient norm grouping preserves tile order. The language example uses compact storage for eligible parameters.
-- [Native device code](native/) combines Xe2 instructions emitted through nGEN with offline-compiled OpenCL C. The runtime is single-device and does not implement distributed training.
+- [Device code](native/) combines Xe2 instructions emitted through nGEN with offline-compiled OpenCL C. The runtime is single-device and does not implement distributed training.
 
 ## License
 
-Original Axel Native code is available under the [MIT License](LICENSE). Bundled and adapted components retain their own terms. See [third-party notices](THIRD_PARTY.md).
+Original Axel code is available under the [MIT License](LICENSE). Bundled and adapted components retain their own terms. See [third-party notices](THIRD_PARTY.md).

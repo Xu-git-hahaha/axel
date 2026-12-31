@@ -14,7 +14,7 @@ This reads the per-step CSVs, verifies sequential steps, finite values, the lear
 
 ## Run on B70
 
-Build with `bash build.sh` first. The Python runner uses the standard library to launch the native binary and validate its 32 output rows. The CSV goes to stdout. The rate and input digest go to stderr. The runner does not manage fans, clocks or thermal protection. We used an external monitor with an 80 °C cutoff on either GPU core or memory.
+Build with `bash build.sh` first. The Python runner uses the standard library to launch the compiled binary and validate its 32 output rows. The CSV goes to stdout. The rate and input digest go to stderr. The runner does not manage fans, clocks or thermal protection. We used an external monitor with an 80 °C cutoff on either GPU core or memory.
 
 ### ResNet-50
 
@@ -42,15 +42,15 @@ python3 benchmarks/run_b70.py qwen4 adamw build/tokens.i32 > build/text-adamw.cs
 python3 benchmarks/run_b70.py qwen4 muon build/tokens.i32 > build/text-muon.csv
 ```
 
-The equivalent native commands are `build/pretrain adamw 32 < build/tokens.i32` and `build/pretrain muon 32 < build/tokens.i32`. The file has 32,769 little-endian int32 IDs. Each training step consumes 1,024 input and target pairs and shares a boundary token with the next step.
+The equivalent C++ commands are `build/pretrain adamw 32 < build/tokens.i32` and `build/pretrain muon 32 < build/tokens.i32`. The file has 32,769 little-endian int32 IDs. Each training step consumes 1,024 input and target pairs and shares a boundary token with the next step.
 
 Use [FineWeb revision 9bb295d](https://huggingface.co/datasets/HuggingFaceFW/fineweb/tree/9bb295ddab0e05d785b879661af7260fed5140fc/sample/10BT) and the [tokenizer at revision c93e56b](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c93e56b88723044caa5fb44d752795e41f7a0cc8/tokenizer-compat). The helper accepts `--parquet` and `--tokenizer` for local files.
 
 ## Reproduce the recorded initialization
 
-The commands above use the native C++ seed-42 initializer. Its random values differ from the CPU fixture used for the published comparisons. To compare the **logged losses**, pass a matching FP32 stream with `--initial PATH` or `--initial -`. The native runner accepts both without framework dependencies.
+The commands above use the C++ seed-42 initializer. Its random values differ from the CPU fixture used for the published comparisons. To compare the **logged losses**, pass a matching FP32 stream with `--initial PATH` or `--initial -`. The Axel runner accepts both without framework dependencies.
 
-An optional [CPU-only fixture generator](https://github.com/Xu-git-hahaha/axel-native/releases/download/v0.12.0-dev.17/reference_init.py) is a separate release asset. It creates random weights without fetching model weights or running any training. It uses NumPy and PyTorch on the CPU. For Qwen4 it also uses Transformers. The environment that generated the B70 fixtures had PyTorch 2.16.0+xpu, NumPy 2.5.5 and Transformers 5.27.1. Compare digests across software builds because random initialization can change. The language fixture materializes roughly 4 GB of parameters in host memory.
+An optional [CPU-only fixture generator](https://github.com/Xu-git-hahaha/axel/releases/download/v0.12.0-dev.17/reference_init.py) is a separate release asset. It creates random weights without fetching model weights or running any training. It uses NumPy and PyTorch on the CPU. For Qwen4 it also uses Transformers. The environment that generated the B70 fixtures had PyTorch 2.16.0+xpu, NumPy 2.5.5 and Transformers 5.27.1. Compare digests across software builds because random initialization can change. The language fixture materializes roughly 4 GB of parameters in host memory.
 
 ```bash
 set -o pipefail
@@ -80,7 +80,7 @@ The fixture generator hashes source tensors in parameter order before converting
 
 **Language.** The [dense Qwen4 recipe](../examples/qwen4.hpp) has 20 layers and 999,663,720 parameters. It trains from random initialization with batch 1, context 1,024 and a tied embedding. The learning rate ramps to 0.0002 over ten updates. The clip threshold is 1. Master weights are FP32. Matrix momentum and AdamW matrix variances use BF16 storage. Muon updates eligible matrices and uses AdamW on the remaining parameters. The reported objective adds 0.01 times the indexer KL loss to token cross-entropy. The RTX CSV retains both components. The B70 trace records their combined value.
 
-**Systems.** B70 used Axel Native dev.17 on Linux x86-64, GCC 13.3, Level Zero loader 1.36.0.0 and Intel GPU runtime and ocloc 26.48.41415.14. The optional B70 vision baseline used PyTorch 2.16.0+xpu with graph replay, channels-last tensors and fused optimizer updates. The RTX 4090 references used PyTorch 2.11.0+cu128 with graph replay. The RTX vision run also used channels-last tensors, cuDNN autotuning and fused optimizers. The language reference used optimized BF16 kernels.
+**Systems.** B70 used Axel dev.17 on Linux x86-64, GCC 13.3, Level Zero loader 1.36.0.0 and Intel GPU runtime and ocloc 26.48.41415.14. The optional B70 vision baseline used PyTorch 2.16.0+xpu with graph replay, channels-last tensors and fused optimizer updates. The RTX 4090 references used PyTorch 2.11.0+cu128 with graph replay. The RTX vision run also used channels-last tensors, cuDNN autotuning and fused optimizers. The language reference used optimized BF16 kernels.
 
 **Reference timing.** The RTX comparison comes from earlier runs on a separate system. For language we take the first 32 rows of a 128-step trace. Its original `step_s` timer also covered waiting for the data source. We preserve it as `with_data_wait_ms` and use its narrower `train_s` timer as `train_ms` to match the B70 timer. The original rates are given in the [results](results/README.md). Changes in hardware, host overhead and libraries can all affect these comparisons. These ratios describe the measured systems and implementations.
 

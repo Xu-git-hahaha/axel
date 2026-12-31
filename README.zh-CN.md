@@ -1,8 +1,8 @@
 ![Axel](docs/axel.svg)
 
-# Axel Native
+# Axel
 
-[English](README.md) · [发布包](https://github.com/Xu-git-hahaha/axel-native/releases/tag/v0.12.0-dev.17) · [B70 测试脚本](benchmarks/run_b70.py) · [逐步数据与计算方法](benchmarks/README.md)
+[English](README.md) · [发布包](https://github.com/Xu-git-hahaha/axel/releases/tag/v0.12.0-dev.17) · [B70 测试脚本](benchmarks/run_b70.py) · [逐步数据与计算方法](benchmarks/README.md)
 
 面向 Intel Arc Pro B70 的 C++17 单卡训练库，开发预览版。用 C++ 搭建固定形状的前向图，自动记录反向传播、梯度裁剪和参数更新，再通过 Level Zero 重放。
 
@@ -17,7 +17,7 @@
 
 使用 BF16。每项截取前 32 步，吞吐按第 6 至 32 步的总工作量除以总训练时间计算。ResNet-50 使用原始 32×32 图像，batch 128，B70 合并三次运行。Qwen4 按 1×1024 从零训练。其余各项只有一次记录。两台机器分开测试，4090 使用此前保存的优化版记录。接近持平的差距需要更多独立测试确认。
 
-下图保留每个训练步。上半部分是两张卡的训练损失，下半部分是 B70 减去 4090 的逐步差值。相同输入下，B70 与此前的原生版本在全部 32 步记录的损失、裁剪前梯度范数和学习率一致。两张卡的数值有差异，32 步也不足以判断最终精度和长期收敛。
+下图保留每个训练步。上半部分是两张卡的训练损失，下半部分是 B70 减去 4090 的逐步差值。相同输入下，B70 与此前的 Axel 版本在全部 32 步记录的损失、裁剪前梯度范数和学习率一致。两张卡的数值有差异，32 步也不足以判断最终精度和长期收敛。
 
 ![ResNet-50 逐步交叉熵和差值](benchmarks/results/resnet50.svg)
 ![Qwen4 逐步总损失和差值](benchmarks/results/qwen4.svg)
