@@ -4,35 +4,35 @@ Rates use steps 6–32. Loss differences use all 32 steps. Each link opens the s
 
 ## ResNet-50 / CIFAR-10
 
-Throughput in images/s. The ratio divides Axel on B70 by the RTX 4090 reference.
+Throughput in images/s. The ratio divides Axel 1.0 on B70 by the RTX 4090 reference.
 
-| Optimizer | B70 dev.17 | RTX 4090 | Ratio | Individual B70 runs |
+| Optimizer | B70 · Axel 1.0 | RTX 4090 | Ratio | Individual B70 runs |
 |:--|--:|--:|--:|--:|
-| [AdamW](resnet50/adamw/) | 26,288.17 | 25,948.49 | 101.31% | 26,294.90 · 26,276.52 · 26,293.09 |
-| [SGD](resnet50/sgd/) | 27,360.19 | 25,898.24 | 105.64% | 27,407.33 · 27,305.24 · 27,368.20 |
+| [AdamW](resnet50/adamw/) | 26,332.17 | 25,948.49 | 101.48% | 26,353.92 · 26,296.17 · 26,346.49 |
+| [SGD](resnet50/sgd/) | 27,434.98 | 25,898.24 | 105.93% | 27,405.90 · 27,444.59 · 27,454.49 |
 
 | Optimizer | B70 final loss | RTX final loss | Mean absolute gap | Max absolute gap |
 |:--|--:|--:|--:|--:|
-| AdamW | 2.193925 | 2.244775 | 0.160090 | 0.616879 |
-| SGD | 2.562290 | 2.430690 | 0.066875 | 0.265424 |
+| AdamW | 2.196073 | 2.244775 | 0.161357 | 0.616879 |
+| SGD | 2.518603 | 2.430690 | 0.060406 | 0.265424 |
 
 ![Per-step loss and signed difference for ResNet-50 / CIFAR-10](resnet50.svg)
 
-All dev.17 trials match B70 dev.15 on every logged loss, gradient norm and learning rate.
+All repeated B70 trials match on every logged loss, gradient norm and learning rate.
 
-| Optimizer | B70 dev.15 | B70 PyTorch XPU | B70 dev.17 |
-|:--|--:|--:|--:|
-| AdamW | 14,247.97 | 20,005.25 | 26,288.17 |
-| SGD | 14,630.67 | 20,767.57 | 27,360.19 |
+| Optimizer | B70 PyTorch XPU | B70 · Axel 1.0 |
+|:--|--:|--:|
+| AdamW | 20,005.25 | 26,332.17 |
+| SGD | 20,767.57 | 27,434.98 |
 
 ## Qwen4 1B / FineWeb
 
-Throughput in tokens/s. The ratio divides Axel on B70 by the RTX 4090 reference.
+Throughput in tokens/s. The ratio divides Axel 1.0 on B70 by the RTX 4090 reference.
 
-| Optimizer | B70 dev.17 | RTX 4090 | Ratio | Individual B70 runs |
+| Optimizer | B70 · Axel 1.0 | RTX 4090 | Ratio | Individual B70 runs |
 |:--|--:|--:|--:|--:|
-| [AdamW](qwen4/adamw/) | 9,307.52 | 11,400.85 | 81.64% | 9,307.52 |
-| [Muon](qwen4/muon/) | 4,526.67 | 4,458.86 | 101.52% | 4,526.67 |
+| [AdamW](qwen4/adamw/) | 9,303.22 | 11,400.85 | 81.60% | 9,303.22 |
+| [Muon](qwen4/muon/) | 4,524.04 | 4,458.86 | 101.46% | 4,524.04 |
 
 | Optimizer | B70 final loss | RTX final loss | Mean absolute gap | Max absolute gap |
 |:--|--:|--:|--:|--:|
@@ -40,8 +40,6 @@ Throughput in tokens/s. The ratio divides Axel on B70 by the RTX 4090 reference.
 | Muon | 11.652864 | 11.655129 | 0.001536 | 0.004379 |
 
 ![Per-step loss and signed difference for Qwen4 1B / FineWeb](qwen4.svg)
-
-All dev.17 trials match B70 dev.14 on every logged loss, gradient norm and learning rate.
 
 The older RTX timer included input wait (AdamW 11,375.25, Muon 4,451.36 tokens/s). The table above uses training time on both devices.
 

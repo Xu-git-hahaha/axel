@@ -11,7 +11,7 @@
 <text x="993" y="51" text-anchor="start" font-size="18" font-weight="600" fill="#18202B">RTX 4090</text>
 <line x1="36" y1="99" x2="1164" y2="99" stroke="#DCE3EB" stroke-width="1" stroke-dasharray="none"/>
 <text x="95" y="136" text-anchor="start" font-size="22" font-weight="700" fill="#18202B">AdamW</text>
-<text x="573" y="135" text-anchor="end" font-size="16" font-weight="400" fill="#475569">Mean |gap|  0.16009</text>
+<text x="573" y="135" text-anchor="end" font-size="16" font-weight="400" fill="#475569">Mean |gap|  0.16136</text>
 <line x1="95" y1="345" x2="573" y2="345" stroke="#DCE3EB" stroke-width="1" stroke-dasharray="none"/>
 <text x="81" y="350" text-anchor="end" font-size="16" font-weight="400" fill="#475569">1.8</text>
 <line x1="95" y1="300.75" x2="573" y2="300.75" stroke="#DCE3EB" stroke-width="1" stroke-dasharray="none"/>
@@ -37,7 +37,7 @@
 <line x1="573" y1="168" x2="573" y2="345" stroke="#DCE3EB" stroke-width="1" stroke-dasharray="none"/>
 <line x1="573" y1="411" x2="573" y2="507" stroke="#DCE3EB" stroke-width="1" stroke-dasharray="none"/>
 <text x="573" y="539" text-anchor="middle" font-size="16" font-weight="400" fill="#475569">32</text>
-<polyline points="95.00,278.33 110.42,196.73 125.84,199.63 141.26,191.17 156.68,192.14 172.10,196.00 187.52,227.74 202.94,246.59 218.35,249.18 233.77,264.04 249.19,281.41 264.61,267.24 280.03,247.64 295.45,280.76 310.87,277.05 326.29,288.92 341.71,296.65 357.13,268.65 372.55,293.29 387.97,313.97 403.39,279.06 418.81,316.72 434.23,301.33 449.65,286.07 465.06,316.14 480.48,298.59 495.90,316.04 511.32,334.88 526.74,316.28 542.16,330.60 557.58,316.83 573.00,310.14" fill="none" stroke="#003F88" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="none"/>
+<polyline points="95.00,278.33 110.42,196.73 125.84,199.63 141.26,191.17 156.68,192.14 172.10,196.00 187.52,227.74 202.94,246.59 218.35,249.18 233.77,264.04 249.19,281.41 264.61,267.24 280.03,247.64 295.45,280.76 310.87,277.05 326.29,288.92 341.71,296.10 357.13,267.44 372.55,290.08 387.97,315.14 403.39,281.46 418.81,316.55 434.23,304.31 449.65,297.45 465.06,309.47 480.48,311.58 495.90,319.74 511.32,333.71 526.74,307.36 542.16,326.16 557.58,311.48 573.00,309.95" fill="none" stroke="#003F88" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="none"/>
 <polyline points="95.00,276.06 110.42,184.11 125.84,207.74 141.26,205.80 156.68,246.74 172.10,212.20 187.52,252.02 202.94,238.08 218.35,258.09 233.77,281.54 249.19,292.53 264.61,247.16 280.03,284.73 295.45,282.28 310.87,293.72 326.29,277.08 341.71,290.87 357.13,280.05 372.55,306.22 387.97,301.91 403.39,314.47 418.81,315.67 434.23,315.77 449.65,314.31 465.06,288.76 480.48,294.95 495.90,316.08 511.32,317.79 526.74,315.71 542.16,336.88 557.58,310.24 573.00,305.64" fill="none" stroke="#C6530B" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 5"/>
 <text x="95" y="386" text-anchor="start" font-size="17" font-weight="600" fill="#18202B">Loss gap   /   B70 − RTX 4090</text>
 <line x1="95" y1="411" x2="573" y2="411" stroke="#DCE3EB" stroke-width="1" stroke-dasharray="none"/>
@@ -61,26 +61,26 @@
 <line x1="280.032" y1="459" x2="280.032" y2="430.261" stroke="#003F88" stroke-width="7" stroke-dasharray="none"/>
 <line x1="295.452" y1="459" x2="295.452" y2="457.819" stroke="#003F88" stroke-width="7" stroke-dasharray="none"/>
 <line x1="310.871" y1="459" x2="310.871" y2="446.086" stroke="#003F88" stroke-width="7" stroke-dasharray="none"/>
-<line x1="326.29" y1="459" x2="326.29" y2="468.17" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
-<line x1="341.71" y1="459" x2="341.71" y2="463.478" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
-<line x1="357.129" y1="459" x2="357.129" y2="450.167" stroke="#003F88" stroke-width="7" stroke-dasharray="none"/>
-<line x1="372.548" y1="459" x2="372.548" y2="448.984" stroke="#003F88" stroke-width="7" stroke-dasharray="none"/>
-<line x1="387.968" y1="459" x2="387.968" y2="468.341" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
-<line x1="403.387" y1="459" x2="403.387" y2="431.56" stroke="#003F88" stroke-width="7" stroke-dasharray="none"/>
-<line x1="418.806" y1="459" x2="418.806" y2="459.814" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
-<line x1="434.226" y1="459" x2="434.226" y2="447.814" stroke="#003F88" stroke-width="7" stroke-dasharray="none"/>
-<line x1="449.645" y1="459" x2="449.645" y2="437.121" stroke="#003F88" stroke-width="7" stroke-dasharray="none"/>
-<line x1="465.065" y1="459" x2="465.065" y2="480.211" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
-<line x1="480.484" y1="459" x2="480.484" y2="461.824" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
-<line x1="495.903" y1="459" x2="495.903" y2="458.968" stroke="#003F88" stroke-width="7" stroke-dasharray="none"/>
-<line x1="511.323" y1="459" x2="511.323" y2="472.241" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
-<line x1="526.742" y1="459" x2="526.742" y2="459.442" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
-<line x1="542.161" y1="459" x2="542.161" y2="454.136" stroke="#003F88" stroke-width="7" stroke-dasharray="none"/>
-<line x1="557.581" y1="459" x2="557.581" y2="464.11" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
-<line x1="573" y1="459" x2="573" y2="462.487" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
+<line x1="326.29" y1="459" x2="326.29" y2="468.172" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
+<line x1="341.71" y1="459" x2="341.71" y2="463.048" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
+<line x1="357.129" y1="459" x2="357.129" y2="449.226" stroke="#003F88" stroke-width="7" stroke-dasharray="none"/>
+<line x1="372.548" y1="459" x2="372.548" y2="446.494" stroke="#003F88" stroke-width="7" stroke-dasharray="none"/>
+<line x1="387.968" y1="459" x2="387.968" y2="469.252" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
+<line x1="403.387" y1="459" x2="403.387" y2="433.424" stroke="#003F88" stroke-width="7" stroke-dasharray="none"/>
+<line x1="418.806" y1="459" x2="418.806" y2="459.679" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
+<line x1="434.226" y1="459" x2="434.226" y2="450.119" stroke="#003F88" stroke-width="7" stroke-dasharray="none"/>
+<line x1="449.645" y1="459" x2="449.645" y2="445.938" stroke="#003F88" stroke-width="7" stroke-dasharray="none"/>
+<line x1="465.065" y1="459" x2="465.065" y2="475.047" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
+<line x1="480.484" y1="459" x2="480.484" y2="471.89" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
+<line x1="495.903" y1="459" x2="495.903" y2="461.838" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
+<line x1="511.323" y1="459" x2="511.323" y2="471.334" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
+<line x1="526.742" y1="459" x2="526.742" y2="452.528" stroke="#003F88" stroke-width="7" stroke-dasharray="none"/>
+<line x1="542.161" y1="459" x2="542.161" y2="450.692" stroke="#003F88" stroke-width="7" stroke-dasharray="none"/>
+<line x1="557.581" y1="459" x2="557.581" y2="459.967" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
+<line x1="573" y1="459" x2="573" y2="462.34" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
 <text x="334" y="568" text-anchor="middle" font-size="16" font-weight="400" fill="#475569">Training step</text>
 <text x="680" y="136" text-anchor="start" font-size="22" font-weight="700" fill="#18202B">SGD</text>
-<text x="1158" y="135" text-anchor="end" font-size="16" font-weight="400" fill="#475569">Mean |gap|  0.06687</text>
+<text x="1158" y="135" text-anchor="end" font-size="16" font-weight="400" fill="#475569">Mean |gap|  0.06041</text>
 <line x1="680" y1="345" x2="1158" y2="345" stroke="#DCE3EB" stroke-width="1" stroke-dasharray="none"/>
 <text x="666" y="350" text-anchor="end" font-size="16" font-weight="400" fill="#475569">2.3</text>
 <line x1="680" y1="300.75" x2="1158" y2="300.75" stroke="#DCE3EB" stroke-width="1" stroke-dasharray="none"/>
@@ -106,7 +106,7 @@
 <line x1="1158" y1="168" x2="1158" y2="345" stroke="#DCE3EB" stroke-width="1" stroke-dasharray="none"/>
 <line x1="1158" y1="411" x2="1158" y2="507" stroke="#DCE3EB" stroke-width="1" stroke-dasharray="none"/>
 <text x="1158" y="539" text-anchor="middle" font-size="16" font-weight="400" fill="#475569">32</text>
-<polyline points="680.00,270.28 695.42,193.58 710.84,223.49 726.26,210.99 741.68,250.60 757.10,220.75 772.52,275.84 787.94,241.49 803.35,293.69 818.77,223.07 834.19,228.28 849.61,274.29 865.03,284.98 880.45,270.99 895.87,309.43 911.29,274.94 926.71,295.71 942.13,249.97 957.55,284.59 972.97,267.82 988.39,309.55 1003.81,264.31 1019.23,297.17 1034.65,308.10 1050.06,309.83 1065.48,289.72 1080.90,304.40 1096.32,309.65 1111.74,257.32 1127.16,329.29 1142.58,306.55 1158.00,267.62" fill="none" stroke="#003F88" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="none"/>
+<polyline points="680.00,270.28 695.42,193.58 710.84,223.49 726.26,210.99 741.68,250.60 757.10,220.75 772.52,275.84 787.94,241.49 803.35,293.69 818.77,223.07 834.19,228.28 849.61,274.29 865.03,284.98 880.45,270.99 895.87,309.43 911.29,274.94 926.71,295.71 942.13,249.97 957.55,284.59 972.97,257.47 988.39,289.09 1003.81,260.68 1019.23,289.13 1034.65,289.95 1050.06,332.61 1065.48,271.20 1080.90,304.55 1096.32,310.76 1111.74,260.87 1127.16,270.87 1142.58,323.84 1158.00,280.51" fill="none" stroke="#003F88" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="none"/>
 <polyline points="680.00,262.70 695.42,261.21 710.84,237.50 726.26,240.90 741.68,252.95 757.10,299.05 772.52,272.30 787.94,236.32 803.35,305.97 818.77,229.52 834.19,231.64 849.61,308.21 865.03,294.90 880.45,286.78 895.87,287.30 911.29,258.74 926.71,273.66 942.13,242.43 957.55,312.84 972.97,270.44 988.39,293.18 1003.81,259.63 1019.23,281.11 1034.65,286.02 1050.06,284.04 1065.48,283.35 1080.90,299.81 1096.32,315.32 1111.74,301.09 1127.16,287.75 1142.58,323.10 1158.00,306.45" fill="none" stroke="#C6530B" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 5"/>
 <text x="680" y="386" text-anchor="start" font-size="17" font-weight="600" fill="#18202B">Loss gap   /   B70 − RTX 4090</text>
 <line x1="680" y1="411" x2="1158" y2="411" stroke="#DCE3EB" stroke-width="1" stroke-dasharray="none"/>
@@ -134,18 +134,18 @@
 <line x1="926.71" y1="459" x2="926.71" y2="470.959" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
 <line x1="942.129" y1="459" x2="942.129" y2="463.089" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
 <line x1="957.548" y1="459" x2="957.548" y2="443.675" stroke="#003F88" stroke-width="7" stroke-dasharray="none"/>
-<line x1="972.968" y1="459" x2="972.968" y2="457.58" stroke="#003F88" stroke-width="7" stroke-dasharray="none"/>
-<line x1="988.387" y1="459" x2="988.387" y2="467.881" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
-<line x1="1003.81" y1="459" x2="1003.81" y2="461.539" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
-<line x1="1019.23" y1="459" x2="1019.23" y2="467.71" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
-<line x1="1034.65" y1="459" x2="1034.65" y2="470.974" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
-<line x1="1050.06" y1="459" x2="1050.06" y2="472.984" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
-<line x1="1065.48" y1="459" x2="1065.48" y2="462.455" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
-<line x1="1080.9" y1="459" x2="1080.9" y2="461.488" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
-<line x1="1096.32" y1="459" x2="1096.32" y2="455.922" stroke="#003F88" stroke-width="7" stroke-dasharray="none"/>
-<line x1="1111.74" y1="459" x2="1111.74" y2="435.261" stroke="#003F88" stroke-width="7" stroke-dasharray="none"/>
-<line x1="1127.16" y1="459" x2="1127.16" y2="481.533" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
-<line x1="1142.58" y1="459" x2="1142.58" y2="450.02" stroke="#003F88" stroke-width="7" stroke-dasharray="none"/>
-<line x1="1158" y1="459" x2="1158" y2="437.944" stroke="#003F88" stroke-width="7" stroke-dasharray="none"/>
+<line x1="972.968" y1="459" x2="972.968" y2="451.962" stroke="#003F88" stroke-width="7" stroke-dasharray="none"/>
+<line x1="988.387" y1="459" x2="988.387" y2="456.781" stroke="#003F88" stroke-width="7" stroke-dasharray="none"/>
+<line x1="1003.81" y1="459" x2="1003.81" y2="459.567" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
+<line x1="1019.23" y1="459" x2="1019.23" y2="463.348" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
+<line x1="1034.65" y1="459" x2="1034.65" y2="461.131" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
+<line x1="1050.06" y1="459" x2="1050.06" y2="485.341" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
+<line x1="1065.48" y1="459" x2="1065.48" y2="452.407" stroke="#003F88" stroke-width="7" stroke-dasharray="none"/>
+<line x1="1080.9" y1="459" x2="1080.9" y2="461.57" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
+<line x1="1096.32" y1="459" x2="1096.32" y2="456.527" stroke="#003F88" stroke-width="7" stroke-dasharray="none"/>
+<line x1="1111.74" y1="459" x2="1111.74" y2="437.184" stroke="#003F88" stroke-width="7" stroke-dasharray="none"/>
+<line x1="1127.16" y1="459" x2="1127.16" y2="449.844" stroke="#003F88" stroke-width="7" stroke-dasharray="none"/>
+<line x1="1142.58" y1="459" x2="1142.58" y2="459.397" stroke="#C6530B" stroke-width="7" stroke-dasharray="none"/>
+<line x1="1158" y1="459" x2="1158" y2="444.934" stroke="#003F88" stroke-width="7" stroke-dasharray="none"/>
 <text x="919" y="568" text-anchor="middle" font-size="16" font-weight="400" fill="#475569">Training step</text>
 </g></svg>

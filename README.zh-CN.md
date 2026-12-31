@@ -4,9 +4,9 @@
 
 **Axel 是面向 Intel GPU 的通用训练引擎。** 用 C++17 [定义模型和损失函数](examples/train.cpp)，选择 AdamW、SGD 或 Muon，每个批次调用一次 `Tape::step()`。Axel 通过自动微分构建反向传播计算图，把前向计算、反向传播、梯度裁剪和参数更新记录到同一份 Level Zero 命令列表中，后续批次直接重放。
 
-当前版本支持在单张 Intel Arc Pro B70 上进行固定形状的 BF16 训练。我们用 ResNet-50 做图像分类，用 Qwen4 1B 做语言模型预训练。在[四组各 32 步的端到端测试](#单卡训练实测)中，Axel 的吞吐量达到 RTX 4090 上 PyTorch 对应实测值的 81.64% 至 105.64%。
+Axel 1.0 支持在单张 Intel Arc Pro B70 上进行固定形状的 BF16 训练。我们用 ResNet-50 做图像分类，用 Qwen4 1B 做语言模型预训练。在[四组各 32 步的端到端测试](#单卡训练实测)中，Axel 的吞吐量达到 RTX 4090 上 PyTorch 对应实测值的 81.60% 至 105.93%。
 
-[English](README.md) · [发布包](https://github.com/Xu-git-hahaha/axel/releases/tag/v0.12.0-dev.17) · [B70 测试脚本](benchmarks/run_b70.py) · [逐步数据与计算方法](benchmarks/README.md)
+[English](README.md) · [发布包 v1.0.0](https://github.com/Xu-git-hahaha/axel/releases/tag/v1.0.0) · [B70 测试脚本](benchmarks/run_b70.py) · [逐步数据与计算方法](benchmarks/README.md)
 
 ## 构建与运行
 
@@ -29,16 +29,16 @@ build/train muon 6
 
 ## 单卡训练实测
 
-| 训练任务 | 优化器 | B70 · Axel | RTX 4090 · PyTorch | B70 / 4090 |
+| 训练任务 | 优化器 | B70 · Axel 1.0 | RTX 4090 · PyTorch | B70 / 4090 |
 |:--|:--|--:|--:|--:|
-| ResNet-50 · CIFAR-10 | AdamW | 26,288.17 图/秒 | 25,948.49 图/秒 | **101.31%** |
-| ResNet-50 · CIFAR-10 | SGD | 27,360.19 图/秒 | 25,898.24 图/秒 | **105.64%** |
-| Qwen4 1B · FineWeb | AdamW | 9,307.52 tokens/s | 11,400.85 tokens/s | **81.64%** |
-| Qwen4 1B · FineWeb | Muon | 4,526.67 tokens/s | 4,458.86 tokens/s | **101.52%** |
+| ResNet-50 · CIFAR-10 | AdamW | 26,332.17 图/秒 | 25,948.49 图/秒 | **101.48%** |
+| ResNet-50 · CIFAR-10 | SGD | 27,434.98 图/秒 | 25,898.24 图/秒 | **105.93%** |
+| Qwen4 1B · FineWeb | AdamW | 9,303.22 tokens/s | 11,400.85 tokens/s | **81.60%** |
+| Qwen4 1B · FineWeb | Muon | 4,524.04 tokens/s | 4,458.86 tokens/s | **101.46%** |
 
 使用 BF16。每项截取前 32 步，吞吐按第 6 至 32 步的总工作量除以总训练时间计算。ResNet-50 使用原始 32×32 图像，batch 128，B70 合并三次运行。Qwen4 按 1×1024 从零训练。其余各项只有一次记录。两台机器分开测试，4090 使用此前保存的优化版记录。接近持平的差距需要更多独立测试确认。
 
-下图保留每个训练步。上半部分是两张卡的训练损失，下半部分是 B70 减去 4090 的逐步差值。相同输入下，B70 与此前的 Axel 版本在全部 32 步记录的损失、裁剪前梯度范数和学习率一致。两张卡的数值有差异，32 步也不足以判断最终精度和长期收敛。
+下图保留每个训练步。上半部分是两张卡的训练损失，下半部分是 B70 减去 4090 的逐步差值。相同输入下，B70 多次重放记录的逐步损失、裁剪前梯度范数和学习率一致。两张卡的数值有差异，32 步也不足以判断最终精度和长期收敛。
 
 ![ResNet-50 逐步交叉熵和差值](benchmarks/results/resnet50.svg)
 ![Qwen4 逐步总损失和差值](benchmarks/results/qwen4.svg)

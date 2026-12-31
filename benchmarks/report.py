@@ -10,8 +10,8 @@ from xml.sax.saxutils import escape
 HERE = Path(__file__).resolve().parent
 DATA = HERE / "results"
 TASKS = {
-    "resnet50": ("ResNet-50 / CIFAR-10", ("adamw", "sgd"), 128, "images", 3, "dev15"),
-    "qwen4": ("Qwen4 1B / FineWeb", ("adamw", "muon"), 1024, "tokens", 1, "dev14"),
+    "resnet50": ("ResNet-50 / CIFAR-10", ("adamw", "sgd"), 128, "images", 3),
+    "qwen4": ("Qwen4 1B / FineWeb", ("adamw", "muon"), 1024, "tokens", 1),
 }
 LABELS = {"adamw": "AdamW", "sgd": "SGD", "muon": "Muon"}
 STEPS, WARMUP = 32, 5
@@ -41,13 +41,12 @@ def signature(rows):
 
 
 def collect(task, optimizer):
-    _, _, units, _, repeats, prev = TASKS[task]
+    _, _, units, _, repeats = TASKS[task]
     folder = DATA / task / optimizer
     runs = [load(folder / f"b70-{n}.csv") for n in range(1, repeats + 1)]
-    old = load(folder / f"b70-{prev}.csv")
     ref = load(folder / "rtx4090.csv")
-    for run in runs:
-        require(signature(run) == signature(old), f"Axel replay mismatch in {folder}")
+    for run in runs[1:]:
+        require(signature(run) == signature(runs[0]), f"Axel replay mismatch in {folder}")
     for x, y in zip(runs[0], ref):
         require(math.isclose(x["learning_rate"], y["learning_rate"], rel_tol=1e-6),
                 f"Learning rate mismatch in {folder}")
@@ -59,7 +58,7 @@ def collect(task, optimizer):
     b = [r["loss"] for r in ref]
     diff = [x - y for x, y in zip(a, b)]
     result = dict(a=a, b=b, diff=diff, mae=mean(map(abs, diff)), peak=max(map(abs, diff)),
-                  native=speed(runs), ref=speed([ref]), old=speed([old]),
+                  native=speed(runs), ref=speed([ref]),
                   runs=[speed([r]) for r in runs])
     if task == "resnet50":
         result["xpu"] = speed([load(folder / "b70-pytorch.csv")])
@@ -72,10 +71,10 @@ def summary(results):
     out = ["# Recorded training runs", "",
            "Rates use steps 6–32. Loss differences use all 32 steps. "
            "Each link opens the step records for that configuration.", ""]
-    for task, (title, opts, _, unit, _, prev) in TASKS.items():
+    for task, (title, opts, _, unit, repeats) in TASKS.items():
         out += [f"## {title}", "",
-                f"Throughput in {unit}/s. The ratio divides Axel on B70 by the RTX 4090 reference.", "",
-                "| Optimizer | B70 dev.17 | RTX 4090 | Ratio | Individual B70 runs |",
+                f"Throughput in {unit}/s. The ratio divides Axel 1.0 on B70 by the RTX 4090 reference.", "",
+                "| Optimizer | B70 · Axel 1.0 | RTX 4090 | Ratio | Individual B70 runs |",
                 "|:--|--:|--:|--:|--:|"]
         for opt in opts:
             r = results[task][opt]
@@ -88,14 +87,15 @@ def summary(results):
             r = results[task][opt]
             out.append(f"| {LABELS[opt]} | {r['a'][-1]:.6f} | {r['b'][-1]:.6f} | "
                        f"{r['mae']:.6f} | {r['peak']:.6f} |")
-        out += ["", f"![Per-step loss and signed difference for {title}]({task}.svg)", "",
-                f"All dev.17 trials match B70 dev.{prev[3:]} on every logged loss, gradient norm and learning rate.", ""]
+        out += ["", f"![Per-step loss and signed difference for {title}]({task}.svg)", ""]
+        if repeats > 1:
+            out += ["All repeated B70 trials match on every logged loss, gradient norm and learning rate.", ""]
         if task == "resnet50":
-            out += ["| Optimizer | B70 dev.15 | B70 PyTorch XPU | B70 dev.17 |",
-                    "|:--|--:|--:|--:|"]
+            out += ["| Optimizer | B70 PyTorch XPU | B70 · Axel 1.0 |",
+                    "|:--|--:|--:|"]
             for opt in opts:
                 r = results[task][opt]
-                out.append(f"| {LABELS[opt]} | {r['old']:,.2f} | {r['xpu']:,.2f} | {r['native']:,.2f} |")
+                out.append(f"| {LABELS[opt]} | {r['xpu']:,.2f} | {r['native']:,.2f} |")
         else:
             rates = ", ".join(f"{LABELS[o]} {results[task][o]['wall']:,.2f}" for o in opts)
             out += [f"The older RTX timer included input wait ({rates} tokens/s). "

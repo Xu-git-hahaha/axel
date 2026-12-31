@@ -10,7 +10,7 @@ The repository ships B70 training commands and numeric reference measurements. I
 python3 benchmarks/report.py --check
 ```
 
-This reads the per-step CSVs, verifies sequential steps, finite values, the learning-rate schedules and agreement between the current and earlier B70 traces. It recomputes the tables and both SVGs and checks the committed files byte for byte. Omit `--check` to regenerate them. Python 3.10 or newer is recommended. No extra packages are needed.
+This reads the per-step CSVs, verifies sequential steps, finite values, the learning-rate schedules and deterministic replay across repeated B70 traces. It recomputes the tables and both SVGs and checks the committed files byte for byte. Omit `--check` to regenerate them. Python 3.10 or newer is recommended. No extra packages are needed.
 
 ## Run on B70
 
@@ -50,7 +50,7 @@ Use [FineWeb revision 9bb295d](https://huggingface.co/datasets/HuggingFaceFW/fin
 
 The commands above use the C++ seed-42 initializer. Its random values differ from the CPU fixture used for the published comparisons. To compare the **logged losses**, pass a matching FP32 stream with `--initial PATH` or `--initial -`. The Axel runner accepts both without framework dependencies.
 
-An optional [CPU-only fixture generator](https://github.com/Xu-git-hahaha/axel/releases/download/v0.12.0-dev.17/reference_init.py) is a separate release asset. It creates random weights without fetching model weights or running any training. It uses NumPy and PyTorch on the CPU. For Qwen4 it also uses Transformers. The environment that generated the B70 fixtures had PyTorch 2.16.0+xpu, NumPy 2.5.5 and Transformers 5.27.1. Compare digests across software builds because random initialization can change. The language fixture materializes roughly 4 GB of parameters in host memory.
+An optional [CPU-only fixture generator](https://github.com/Xu-git-hahaha/axel/releases/download/v1.0.0/reference_init.py) is a separate release asset. It creates random weights without fetching model weights or running any training. It uses NumPy and PyTorch on the CPU. For Qwen4 it also uses Transformers. The environment that generated the B70 fixtures had PyTorch 2.16.0+xpu, NumPy 2.5.5 and Transformers 5.27.1. Compare digests across software builds because random initialization can change. The language fixture materializes roughly 4 GB of parameters in host memory.
 
 ```bash
 set -o pipefail
@@ -80,7 +80,7 @@ The fixture generator hashes source tensors in parameter order before converting
 
 **Language.** The [dense Qwen4 recipe](../examples/qwen4.hpp) has 20 layers and 999,663,720 parameters. It trains from random initialization with batch 1, context 1,024 and a tied embedding. The learning rate ramps to 0.0002 over ten updates. The clip threshold is 1. Master weights are FP32. Matrix momentum and AdamW matrix variances use BF16 storage. Muon updates eligible matrices and uses AdamW on the remaining parameters. The reported objective adds 0.01 times the indexer KL loss to token cross-entropy. The RTX CSV retains both components. The B70 trace records their combined value.
 
-**Systems.** B70 used Axel dev.17 on Linux x86-64, GCC 13.3, Level Zero loader 1.36.0.0 and Intel GPU runtime and ocloc 26.48.41415.14. The optional B70 vision baseline used PyTorch 2.16.0+xpu with graph replay, channels-last tensors and fused optimizer updates. The RTX 4090 references used PyTorch 2.11.0+cu128 with graph replay. The RTX vision run also used channels-last tensors, cuDNN autotuning and fused optimizers. The language reference used optimized BF16 kernels.
+**Systems.** B70 used Axel 1.0.0 on Linux x86-64, GCC 13.3, Level Zero loader 1.36.0.0 and Intel GPU runtime and ocloc 26.48.41415.14. The optional B70 vision baseline used PyTorch 2.16.0+xpu with graph replay, channels-last tensors and fused optimizer updates. The RTX 4090 references used PyTorch 2.11.0+cu128 with graph replay. The RTX vision run also used channels-last tensors, cuDNN autotuning and fused optimizers. The language reference used optimized BF16 kernels.
 
 **Reference timing.** The RTX comparison comes from earlier runs on a separate system. For language we take the first 32 rows of a 128-step trace. Its original `step_s` timer also covered waiting for the data source. We preserve it as `with_data_wait_ms` and use its narrower `train_s` timer as `train_ms` to match the B70 timer. The original rates are given in the [results](results/README.md). Changes in hardware, host overhead and libraries can all affect these comparisons. These ratios describe the measured systems and implementations.
 
@@ -88,7 +88,7 @@ The fixture generator hashes source tensors in parameter order before converting
 
 Each CSV retains the step, training objective, pre-clip global gradient norm, learning rate and training time in milliseconds. All 32 steps contribute to the loss comparisons. The lower plots show the signed difference between Axel and the reference at the same step. The mean absolute gap is the mean of the 32 absolute differences. Each panel uses its own labeled scale.
 
-- **Within B70**, compare dev.17 to dev.15 for vision and dev.14 for language. Every logged loss, norm and learning rate agrees at recorded precision. The plotted B70 trace uses the first run after checking all repeats.
+- **Within B70**, repeated vision trials agree on every logged loss, norm and learning rate at recorded precision. The plotted B70 trace uses the first run after checking all repeats.
 - **Across devices**, the curves do differ. BF16 implementations and reduction order can affect the trajectory. These short runs measure early training behavior. They cannot determine final accuracy, perplexity or long-run convergence.
 
 The CSVs under [results](results/) contain only recorded numeric metrics. The input data, checkpoints and reference-device training code are excluded.
