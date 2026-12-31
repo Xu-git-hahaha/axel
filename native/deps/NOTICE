@@ -1,0 +1,7 @@
+nGEN header library. Upstream code is unmodified.
+Source: oneDNN v3.9.1, third_party/ngen
+https://github.com/uxlfoundation/oneDNN/tree/v3.9.1/third_party/ngen
+Source archive SHA-256 fa44702f5979ed5ab927f7ccc1d2947adb4e6d0e58c433149465c5fc71e3bd45
+See ngen/LICENSE for Apache 2.0 and ngen/COPYRIGHT for the package's MIT notices.
+The matrix multiplication generator in forge.cpp is separate. It uses nGEN only for
+instruction encoding, dependencies and the Intel GPU binary interface.

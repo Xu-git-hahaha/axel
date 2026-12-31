@@ -1,0 +1,506 @@
+// Token-major BF16 at the boundary, head-major FP32 for ordered attention.
+#pragma OPENCL FP_CONTRACT OFF
+typedef ushort bf;
+inline float wide(bf x){return as_float((uint)x<<16);}
+inline bf pack(float x){return intel_convert_bfloat16_as_ushort(x);}
+inline float bfround(float x){return wide(pack(x));}
+#define SIMD __attribute__((intel_reqd_sub_group_size(16)))
+#define WIDE __attribute__((intel_reqd_sub_group_size(32)))
+#define I ((uint)get_global_id(0))
+#define L ((uint)get_sub_group_local_id())
+#define B ((uint)get_group_id(0))
+SIMD kernel void expand_heads(global const bf *x,global float *y,uint t,uint d,
+                              uint h,uint repeat,float scale) {
+    uint index=I*8;
+    uint bh=index/(t*d),row=index/d%t,col=index%d;
+    uint pos=((bh/h*t+row)*(h/repeat)+(bh%h)/repeat)*d+col;
+    vstore8(intel_convert_as_bfloat168_float8(vload8(0,x+pos))*scale,I,y);
+}
+SIMD kernel void reduce_heads(global const float *x,global bf *y,uint t,uint d,
+                              uint h,uint repeat,float scale,uint transpose) {
+    uint head=I/d%h,batch=I/(t*d*h),row=(I/(d*h))%t,col=I%d;
+    uint pos=(batch*h+head)*repeat*t*d+(transpose?col*t+row:row*d+col);
+    float s=0.f;
+    for(uint j=0;j<min(repeat,4u);j++) {
+        float lane=0.f;
+        for(uint r=j;r<repeat;r+=4)lane+=x[pos+r*t*d]*scale;
+        s+=lane;
+    }
+    y[I]=pack(s);
+}
+SIMD kernel void reduce_heads8(global const float *x,global bf *y,uint t,uint d,
+                              uint h,uint repeat,float scale,uint transpose) {
+    uint i=I*8,head=i/d%h,batch=i/(t*d*h),row=(i/(d*h))%t,col=i%d;
+    uint pos=(batch*h+head)*repeat*t*d+row*d+col;
+    float8 s=0.f;
+    for(uint j=0;j<min(repeat,4u);j++) {
+        float8 lane=0.f;
+        for(uint r=j;r<repeat;r+=4)lane+=vload8(0,x+pos+r*t*d)*scale;
+        s+=lane;
+    }
+    vstore8(intel_convert_bfloat168_as_ushort8(s),I,y);
+}
+inline float fold32(float s){
+    #pragma unroll
+    for(uint k=1;k<32;k*=2)s+=intel_sub_group_shuffle_down(s,s,k);
+    return sub_group_broadcast(s,0);
+}
+inline float fold_parts(float *s,uint count){
+    for(uint k=1;k<count;k*=2)
+        for(uint j=0;j<count;j+=k*2)s[j]+=s[j+k];
+    return s[0];
+}
+// One SIMD32 subgroup handles one query. The attention mask is shared across heads.
+inline void row_softmax(global float *p,global const uchar *mask,uint t,uint heads,uint causal) {
+    uint base=B*t,idx=(B/(heads*t)*t+B%t)*t,n=t/256;
+    float hi=-FLT_MAX;
+    float4 v[16];
+    for(uint j=0;j<2*n;j++){
+        uint c=(j*32+L)*4;
+        // The producer may omit tiles wholly above the causal diagonal.
+        // A four-wide load never crosses a 16-column tile boundary.
+        float4 a=causal && c>B%t ? (float4)(-INFINITY) : vload4(0,p+base+c);
+        int4 valid=convert_int4(vload4(0,mask+idx+c))!=0;
+        a=select((float4)(-INFINITY),a,valid);
+        v[j]=a;
+        hi=fmax(hi,fmax(fmax(a.x,a.z),fmax(a.y,a.w)));
+    }
+    hi=sub_group_reduce_max(hi);
+    float s[8];
+    for(uint j=0;j<n;j++) {
+        float4 x=exp(v[j]-hi),y=exp(v[j+n]-hi);
+        v[j]=x;v[j+n]=y;
+        s[j]=fold32(((((((x.x+x.y)+x.z)+x.w)+y.x)+y.y)+y.z)+y.w);
+    }
+    float z=fold_parts(s,n);
+    float inv=z==0.f?0.f:1.f/z;
+    for(uint j=0;j<2*n;j++)vstore4(v[j]*inv,0,p+base+(j*32+L)*4);
+}
+WIDE kernel void softmax_masked(global float *p,global const uchar *mask,uint t,uint heads,uint causal) {
+    switch(t) {
+        case 256:row_softmax(p,mask,256,heads,causal);break;
+        case 512:row_softmax(p,mask,512,heads,causal);break;
+        case 1024:row_softmax(p,mask,1024,heads,causal);break;
+        case 2048:row_softmax(p,mask,2048,heads,causal);break;
+    }
+}
+// Two subgroups independently reduce the left and right halves of
+// one row. The last addition joins the roots of those same two subtrees.
+inline void paired_grad(global float *y,global const float *p,int t,int count,local float *shared,uint causal) {
+    global const float *d=y;
+    const int lane=get_sub_group_local_id(),part=get_sub_group_id();
+    const int r=get_group_id(0)*t+part*(t/2)+lane*4;
+    float4 a[8],b[8];
+    float u[8];
+    #pragma unroll
+    for (int j=0;j<count;j++){
+        int i=r+j*32*4;
+        a[j]=vload4(0,p+i);
+        b[j]=causal && i%t>B%t ? (float4)(0.f) : vload4(0,d+i);
+    }
+    #pragma unroll
+    for(int j=0;j<count;j++) {
+        float z=0.f;
+        #pragma unroll
+        for(int i=0;i<4;i++)z=fma(a[j][i],b[j][i],z);
+        #pragma unroll
+        for(int k=1;k<32;k*=2)z+=intel_sub_group_shuffle_down(z,z,k);
+        u[j]=z;
+    }
+    #pragma unroll
+    for(int k=1;k<count;k*=2){
+        #pragma unroll
+        for(int j=0;j<count;j+=2*k)u[j]+=u[j+k];
+    }
+    if(!lane)shared[part]=u[0];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float dot=lane<2?shared[lane]:0.0f;
+    dot+=intel_sub_group_shuffle_down(dot,dot,1);
+
+    float sm=sub_group_broadcast(dot,0);
+    #pragma unroll
+    for(int j=0;j<count;j++)
+        vstore4(a[j]*(b[j]-sm),0,y+r+j*32*4);
+}
+
+WIDE __attribute__((reqd_work_group_size(64,1,1)))
+kernel void softmax_grad(global float *dp,global const float *p,uint t,uint causal) {
+    local float shared[2];
+    switch(t) {
+        case 256:paired_grad(dp,p,256,1,shared,causal);break;
+        case 512:paired_grad(dp,p,512,2,shared,causal);break;
+        case 1024:paired_grad(dp,p,1024,4,shared,causal);break;
+        case 2048:paired_grad(dp,p,2048,8,shared,causal);break;
+    }
+}
+
+SIMD kernel void split_features8(global bf *x, global bf *a,global bf *b,
+                                uint n,uint width,uint left,uint backward) {
+    uint i=I*8;
+    if(i>=n)return;
+    uint group=i/width,j=i%width;
+    global bf *p=j<left?a+group*left+j:b+group*(width-left)+(j-left);
+    if(backward)vstore8(vload8(0,p),I,x);
+    else vstore8(vload8(I,x),0,p);
+}
+SIMD kernel void split_features(global bf *x, global bf *a,global bf *b,
+                                uint n,uint width,uint left,uint backward) {
+    uint i=I;
+    if(i>=n)return;
+    uint group=i/width,j=i%width;
+    if(j<left) {
+        if(backward)x[i]=a[group*left+j];else a[group*left+j]=x[i];
+    } else {
+        uint k=group*(width-left)+j-left;
+        if(backward)x[i]=b[k];else b[k]=x[i];
+    }
+}
+SIMD kernel void pool_tokens(global bf *x,global bf *y,uint n,uint width,uint factor,uint backward) {
+    uint i=I;
+    if(i>=n)return;
+    uint pos=i/width*width*factor+i%width;
+    if(backward) {
+        bf v=pack(wide(y[i])/(float)factor);
+        for(uint j=0;j<factor;j++)x[pos+j*width]=v;
+    } else {
+        float s=0.f;
+        for(uint j=0;j<factor;j++)s+=wide(x[pos+j*width]);
+        y[i]=pack(s/(float)factor);
+    }
+}
+// One subgroup handles both halves of each rotation. The unrotated
+// suffix copies full cache lines and never enters the trigonometric path.
+SIMD kernel void rotary_pairs(global const bf *x,global const bf *table,global bf *y,
+                              uint n,uint pitch,uint d,uint r,uint seq,uint inverse) {
+    uint start=(I>>4)*d;
+    if(start>=n)return;
+    uint row=(start/pitch%seq)*r;
+    for(uint j=L;j<r/2;j+=16) {
+        float c=wide(table[row+j]),s=wide(table[row+j+r/2]);
+        uint i=start+j;
+        float u=wide(x[i]),v=wide(x[i+r/2]);
+        float uc=bfround(u*c),vc=bfround(v*c);
+        float us=bfround(u*s),vs=bfround(v*s);
+        y[i]=pack(inverse?(uc+vs)+0.f:uc-vs);
+        y[i+r/2]=pack(inverse?(vc-us)+0.f:vc+us);
+    }
+    for(uint j=r;j<d;j+=32){
+        uint i=start+j+L*2;
+        vstore2(vload2(0,x+i),0,y+i);
+    }
+}
+SIMD kernel void rotary_bf(global const bf *x,global const bf *table,global bf *y,
+                           uint n,uint pitch,uint d,uint r,uint seq,uint inverse) {
+    uint i=I;
+    if(i>=n)return;
+    uint c=i%d;
+    if(c>=r){y[i]=x[i];return;}
+    uint a=(i/pitch%seq)*r+c%(r/2);
+    float cosine=wide(table[a]),sine=wide(table[a+r/2]);
+    float u=wide(x[i]),v=wide(x[c<r/2?i+r/2:i-r/2]);
+    float left=bfround(u*cosine),right=bfround(v*sine);
+    float value=(c<r/2)^(inverse!=0)?left-right:left+right;
+    // Concatenation contributes a positive zero to both sliced adjoints.
+    y[i]=pack(inverse?value+0.f:value);
+}
+SIMD kernel void sigmoid_mul(global const bf *x,global const bf *g,global bf *y,uint n) {
+    uint i=I;
+    if(i<n)y[i]=pack(wide(x[i])*bfround(1.f/(1.f+exp(-wide(g[i])))));
+}
+SIMD kernel void sigmoid_mul_bwd(global const bf *x,global const bf *g,global const bf *dy,
+                                global bf *dx,global bf *dg,uint n) {
+    uint i=I;
+    if(i>=n)return;
+    float s=bfround(1.f/(1.f+exp(-wide(g[i]))));
+    float t=bfround(wide(x[i])*wide(dy[i]));
+    dx[i]=pack(wide(dy[i])*s);
+    dg[i]=pack(bfround(t*bfround(1.f-s))*s);
+}
+
+// Head-major BF16 products for discrete routing and the detached target.
+// Preserve the intermediate BF16 rounding before scaling either result.
+SIMD kernel void head_products(global const bf *q,global const bf *k,global float *out,
+                              uint rows,uint cols,uint h,uint kv,uint d,float gain) {
+    uint bh=get_group_id(2),c=get_group_id(0)*16+L,r=get_group_id(1)*8;
+    uint a=((bh/h*rows+r)*h+bh%h)*d;
+    uint b=((bh/h*cols+c)*kv+(bh%h)/(h/kv))*d;
+    float8 s=0.f;
+    for(uint j=0;j<d;j+=16) {
+        short8 v;
+        #pragma unroll
+        for(uint i=0;i<8;i++)v[i]=as_short(q[a+i*h*d+j+L]);
+        int8 u=as_int8(vload16(0,k+b+j));
+        s=intel_sub_group_bf16_bf16_matrix_mad_k16(v,u,s);
+    }
+    #pragma unroll
+    for(uint i=0;i<8;i++)out[(bh*rows+r+i)*cols+c]=bfround(s[i])*gain;
+}
+SIMD kernel void causal_blocks(global uchar *mask,uint t,uint f) {
+    mask[I]=(I%t)<(((I/t)%t+1)/f)*f;
+}
+// Keep a deterministic earlier-index tie break for equal BF16 scores.
+SIMD kernel void choose_groups(global const float *s,global uchar *mask,
+                               uint t,uint h,uint f,uint budget) {
+    local float scores[512];
+    uint j=get_local_id(0),row=B%t,g=t/f,valid=(row+1)/f;
+    uint rank=0;
+    // All work items in a row agree on this branch. Skip the score
+    // reduction when the budget covers every complete group.
+    if(valid>budget) {
+        float value=0.f;
+        for(uint a=0;a<h;a++)value+=fmax(0.f,s[((B/t*h+a)*t+row)*g+j]);
+        scores[j]=value;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if(j<valid) {
+            // Compare eight scores per load. Equal scores are ordered by
+            // their original index, including groups in the partial tail.
+            uint a=0;
+            uint8 counters=0u;
+            for(;a+7<valid;a+=8) {
+                float8 v=vload8(0,scores+a);
+                uint8 indices=a+(uint8)(0,1,2,3,4,5,6,7);
+                counters+=as_uint8((v>value)|((v==value)&(indices<j)))&1u;
+            }
+            uint4 sums=counters.lo+counters.hi;
+            uint2 pair=sums.lo+sums.hi;
+            rank=pair.x+pair.y;
+            for(;a<valid;++a) {
+                float v=scores[a];
+                rank+=(v>value)|((v==value)&(a<j));
+            }
+        }
+    }
+    for(uint a=0;a<f;a++) {
+        uint c=j*f+a;
+        mask[B*t+c]=j<valid?(rank<budget):(c<=row);
+    }
+}
+SIMD kernel void index_pool(global const float *p,global float *target,uint t,uint h,uint f) {
+    uint n=t/f,r=I/n%t,c=I%n,b=I/n/t;
+    uint base=(b*h*t+r)*t+c*f;
+    float parts[8];
+    for(uint k=0;k<f;k++){
+        float z=0.f;
+        for(uint j=0;j<min(4u,h);j++){
+            float u=0.f;
+            for(uint i=j;i<h;i+=4)u+=p[base+i*t*t+k];
+            z+=u;
+        }
+        parts[k]=z*(1.f/h);
+    }
+    target[I]=fold_parts(parts,f);
+}
+SIMD kernel void index_widen(global const bf *a,global float *b) {b[I]=wide(a[I]);}
+SIMD kernel void index_narrow(global const float *a,global bf *b,uint m,uint n,uint transpose) {
+    uint pos=I/(m*n)*(m*n)+(I%n)*m+I/n%m;
+    b[I]=pack(a[transpose?pos:I]);
+}
+SIMD kernel void index_logits(global const float *dots,global float *logits,
+                              uint t,uint h,uint f,float scale) {
+    uint g=t/f,row=I/g,c=I%g;
+    float s=0.f;
+    for(uint j=0;j<h;j++)s+=fmax(dots[(row*h+j)*g+c],0.f);
+    logits[I]=c<(row%t+1)/f?s*scale:-1.e9f;
+}
+// Each row contains a power of two complete groups.
+WIDE kernel void index_log_prob(global float *scores,uint g) {
+    float v[16],z[16],hi=-FLT_MAX;
+    uint n=g/32,base=B*g+L;
+    for(uint j=0;j<n;j++) {
+        v[j]=scores[base+j*32];hi=fmax(hi,v[j]);
+    }
+    hi=sub_group_reduce_max(hi);
+    for(uint j=0;j<n;j++)z[j]=exp(v[j]-hi);
+    float normalizer;
+    if(g>=256) {
+        float terms[2];
+        for(uint j=0;j<g/256;j++){
+            uint i=B*g+j*128+L*4;
+            float4 x=exp(vload4(0,scores+i)-hi),y=exp(vload4(0,scores+i+g/2)-hi);
+            terms[j]=fold32(((((((x.x+x.y)+x.z)+x.w)+y.x)+y.y)+y.z)+y.w);
+        }
+        normalizer=log(fold_parts(terms,g/256));
+    } else normalizer=log(fold32(fold_parts(z,n)));
+    for(uint j=0;j<n;j++)scores[base+j*32]=(v[j]-hi)-normalizer;
+}
+WIDE kernel void index_loss(global const float *p,global const float *logp,global float *loss,
+                            uint t,uint f) {
+    uint g=t/f,base=B*g;
+    float4 x=0.f;
+    for(uint i=L*4;i<g;i+=128) {
+        float4 u=vload4(0,p+base+i),v=vload4(0,logp+base+i);
+        x+=u*(log(fmax(u,(float4)1.e-12f))-v);
+    }
+    float result=fold32(((x.x+x.y)+x.z)+x.w);
+    if(!L && B%t>=f-1)loss[B/t*(t-f+1)+B%t-(f-1)]=result;
+}
+WIDE kernel void index_grad(global const float *target,global const float *logp,global float *dots,
+                            uint t,uint h,uint f,float gain,float norm) {
+    uint g=t/f,base=B*g,n=g/32;
+    float s[16];
+    if(g<128) {
+        for(uint j=0;j<n;j++)s[j]=fold32(-norm*target[base+j*32+L]);
+    } else for(uint j=0;j<g/128;j++) {
+        float4 x=-norm*vload4(0,target+base+j*128+L*4);
+        s[j]=fold32(((x.x+x.y)+x.z)+x.w);
+    }
+    float partial=fold_parts(s,g>=128?g/128:n);
+    for(uint j=0;j<n;j++){
+        uint c=j*32+L,i=base+c;
+        float ds=fma(-exp(logp[i]),partial,-norm*target[i]);
+        for(uint r=0;r<h;r++){
+            uint pos=(B*h+r)*g+c;
+            dots[pos]=c<(B%t+1)/f && dots[pos]>0.f?ds*gain:0.f;
+        }
+    }
+}
+SIMD kernel void aux_mean(global const ulong *values,global float *loss,uint n,float weight) {
+    if(I==0) {
+        float total=0.f;
+        for(uint j=0;j<n;j++)total+=*((global const float *)values[j]);
+        *loss+=total*(1.f/n)*weight;
+    }
+}
+
+SIMD kernel void order_pack(global const float *x,global float *dst,uint m,uint k,uint parts) {
+    uint l=k/parts,b=I/(m*k),r=I/l%m,j=I/l/m%parts;
+    dst[I]=x[(b*m+r)*k+j*l+I%l];
+}
+SIMD kernel void order_finish(global const float *x,global float *dst,uint step,uint parts) {
+    uint i=I/step*(step*parts)+I%step;
+    float s=x[i];
+    for(uint j=1;j<parts;j++)s+=x[i+j*step];
+    dst[I]=s;
+}
+
+// A compressed key is broadcast over the token axis. Complete the dot
+// over query heads before summing the per-token derivatives. Flattening
+// the two axes into one contraction changes FP32 rounding.
+SIMD kernel void broadcast_keys_grad(global const float *q,global const float *ds,
+                                     global bf *dk,uint t,uint g,uint h,uint w) {
+    uint item=I/8,l=I%8;
+    uint batch=item/(g*w),row=item/w%g,c=item%w;
+    local float partial[128];
+    float result=0.f;
+    for(uint z=0;z<4;z++) {
+        float s=0.f;
+        for(uint k=l+8*z;k<t;k+=32) {
+            uint a=(batch*t+k)*h;
+            float v=0.f;
+            for(uint i=0;i<h;i++)v=fma(q[(a+i)*w+c],ds[(a+i)*g+row],v);
+            s+=v;
+        }
+        result+=s;
+    }
+    uint j=get_local_id(0);
+    partial[j]=result;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if(!l) {
+        float4 u=vload4(0,partial+j)+vload4(0,partial+j+4);
+        dk[item]=pack((u.x+u.z)+(u.y+u.w));
+    }
+}
+
+// Each token residue class reduces its four query heads in order.
+// Join the class sums in two stages to reproduce the original tree.
+SIMD kernel void broadcast_keys4(global const float *q,global const float *ds,
+                                 global bf *dk,uint t,uint g,uint w) {
+    uint row=get_group_id(1)*4,c=B*16+L,batch=get_group_id(2);
+    uint j=get_local_id(0),l=j/16;
+    local float4 part[512];
+    float4 result=0.f;
+    #pragma unroll 4
+    for(uint k=l;k<t;k+=32) {
+        uint a=(batch*t+k)*4;
+        float4 v=0.f;
+        #pragma unroll
+        for(uint i=0;i<4;i++)
+            v=fma((float4)q[(a+i)*w+c],vload4(0,ds+(a+i)*g+row),v);
+        result+=v;
+    }
+    part[j]=result;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if(j<128)part[j]=((part[j]+part[j+128])+part[j+256])+part[j+384];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if(!l) {
+        float4 u=(part[L]+part[L+64])+(part[L+32]+part[L+96]);
+        float4 v=(part[L+16]+part[L+80])+(part[L+48]+part[L+112]);
+        u+=v;
+        for(uint i=0;i<4;i++)dk[(batch*g+row+i)*w+c]=pack(u[i]);
+    }
+}
+
+// A detached attention target needs the rounded scores only. The second
+// contraction shares the loaded key panel and preserves the DPAS order.
+SIMD kernel void teacher_scores(global const bf *q,global const bf *k,global bf *out,
+                                uint t,uint h,uint kv,uint d) {
+    uint bh=get_group_id(2),r=get_group_id(1)*16,c=B*16+L;
+    if(B>get_group_id(1))return;
+    uint a=((bh/h*t+r)*h+bh%h)*d;
+    uint b=((bh/h*t+c)*kv+(bh%h)/(h/kv))*d;
+    float8 s=0.f,u=0.f;
+    #pragma unroll 2
+    for(uint j=0;j<d;j+=16) {
+        short8 v,w;
+        #pragma unroll
+        for(uint i=0;i<8;i++){
+            v[i]=as_short(q[a+i*h*d+j+L]);
+            w[i]=as_short(q[a+(i+8)*h*d+j+L]);
+        }
+        int8 y=as_int8(vload16(0,k+b+j));
+        s=intel_sub_group_bf16_bf16_matrix_mad_k16(v,y,s);
+        u=intel_sub_group_bf16_bf16_matrix_mad_k16(w,y,u);
+    }
+    #pragma unroll
+    for(uint i=0;i<8;i++){
+        out[(bh*t+r+i)*t+c]=pack(s[i]);
+        out[(bh*t+r+i+8)*t+c]=pack(u[i]);
+    }
+}
+
+// Four independent head sums feed a single ordered feature reduction.
+// A fully masked row contributes zero to the auxiliary target.
+#define TEACHER(T) \
+WIDE kernel void teacher_pool##T(global const bf *x,global float *target,uint h,float scale) { \
+    uint part=get_sub_group_id(),row=B%T,stop=(row+1)/4; \
+    float4 sums[T/128]; \
+    _Pragma("unroll") \
+    for(uint j=0;j<T/128;j++)sums[j]=0.f; \
+    _Pragma("unroll 1") \
+    for(uint head=part;head<h;head+=4) { \
+        uint base=((B/T*h+head)*T+row)*T; \
+        float4 v[T/128]; \
+        float hi=-FLT_MAX; \
+        _Pragma("unroll") \
+        for(uint j=0;j<T/128;j++){ \
+            uint c=j*32+L; \
+            float4 a=(float4)(-INFINITY); \
+            if(c<stop)a=as_float4(convert_uint4(vload4(c,x+base))<<16)*scale; \
+            v[j]=a; \
+            hi=fmax(hi,fmax(fmax(a.x,a.z),fmax(a.y,a.w))); \
+        } \
+        hi=sub_group_reduce_max(hi); \
+        float terms[T/256]; \
+        _Pragma("unroll") \
+        for(uint j=0;j<T/256;j++){ \
+            float4 a=exp(v[j]-hi),b=exp(v[j+T/256]-hi); \
+            v[j]=a;v[j+T/256]=b; \
+            terms[j]=fold32(((((((a.x+a.y)+a.z)+a.w)+b.x)+b.y)+b.z)+b.w); \
+        } \
+        float z=fold_parts(terms,T/256),inv=z==0.f?0.f:1.f/z; \
+        _Pragma("unroll") \
+        for(uint j=0;j<T/128;j++)sums[j]+=v[j]*inv; \
+    } \
+    local float4 shared[T]; \
+    _Pragma("unroll") \
+    for(uint j=0;j<T/128;j++)shared[part*(T/4)+32*j+L]=sums[j]; \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+    for(uint i=get_local_id(0);i<T/4;i+=128){ \
+        float4 p=(((shared[i]+shared[i+T/4])+shared[i+T/2])+shared[i+3*T/4])*(1.f/h); \
+        target[B*(T/4)+i]=(p.x+p.y)+(p.z+p.w); \
+    } \
+}
+TEACHER(256)
+TEACHER(512)
+TEACHER(1024)
+TEACHER(2048)

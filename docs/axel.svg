@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1080" height="216" viewBox="0 0 1080 216" role="img" aria-labelledby="title desc">
+  <title id="title">Axel</title>
+  <desc id="desc">The Axel wordmark beside an array of matrix tiles with a raised X.</desc>
+  <defs>
+    <linearGradient id="ink" x1="0" x2="1" y1="0" y2="0.4">
+      <stop stop-color="#090f20"/>
+      <stop offset="1" stop-color="#101b39"/>
+    </linearGradient>
+    <linearGradient id="a" x1="0.2" y1="0.8" x2="0.85" y2="0.3">
+      <stop stop-color="#6377ff"/>
+      <stop offset="1" stop-color="#92a8ff"/>
+    </linearGradient>
+    <linearGradient id="fade">
+      <stop stop-color="white" stop-opacity="0"/>
+      <stop offset="0.56" stop-color="white"/>
+      <stop offset="1" stop-color="white" stop-opacity="0.45"/>
+    </linearGradient>
+    <mask id="falloff">
+      <path fill="url(#fade)" d="M400 0h680v216H400z"/>
+    </mask>
+    <clipPath id="frame"><rect width="1080" height="216" rx="18"/></clipPath>
+    <pattern id="grid" patternUnits="userSpaceOnUse" x="790" y="119" width="56" height="28">
+      <path d="M0 14 28 0l28 14-28 14z" fill="none" stroke="#344875" stroke-width=".9"/>
+      <path d="m0 14 2.8-1.4L5.6 14l-2.8 1.4zM28 0l-2.8 1.4L22.4 0M56 14l-2.8 1.4-2.8-1.4 2.8-1.4zM28 28l-2.8-1.4-2.8 1.4" fill="#708bc6"/>
+    </pattern>
+    <g id="tile">
+      <path d="m-25 0 25 12.5L25 0v6L0 18.5-25 6z" fill="#202e6a"/>
+      <path d="m0 12.5 25-12.5v6L0 18.5z" fill="#131e4b"/>
+      <path d="M0-12.5 25 0 0 12.5-25 0z" fill="currentColor"/>
+    </g>
+    <g id="cap">
+      <path d="m-25 0 25 12.5L25 0v12L0 24.5-25 12z" fill="#46bea9"/>
+      <path d="m0 12.5 25-12.5v12L0 24.5z" fill="#278686"/>
+      <path d="M0-12.5 25 0 0 12.5-25 0z" fill="#86ffe0"/>
+    </g>
+  </defs>
+  <g clip-path="url(#frame)">
+    <path fill="url(#ink)" d="M0 0h1080v216H0z"/>
+    <path fill="url(#grid)" mask="url(#falloff)" d="M400 0h680v216H400z"/>
+    <g transform="translate(790 113)">
+      <use xlink:href="#tile" x="0" y="-84" color="#92aaff"/>
+      <use xlink:href="#tile" x="-28" y="-70" color="#627df2"/>
+      <use xlink:href="#tile" x="28" y="-70" color="#92aaff"/>
+      <use xlink:href="#tile" x="-56" y="-56" color="#92aaff"/>
+      <use xlink:href="#tile" x="0" y="-56" color="#748bff"/>
+      <use xlink:href="#tile" x="56" y="-56" color="#748bff"/>
+      <use xlink:href="#cap" x="-84" y="-48"/>
+      <use xlink:href="#tile" x="-28" y="-42" color="#506bda"/>
+      <use xlink:href="#tile" x="28" y="-42" color="#748bff"/>
+      <use xlink:href="#cap" x="84" y="-48"/>
+      <use xlink:href="#tile" x="-112" y="-28" color="#506bda"/>
+      <use xlink:href="#cap" x="-56" y="-34"/>
+      <use xlink:href="#tile" x="0" y="-28" color="#627df2"/>
+      <use xlink:href="#cap" x="56" y="-34"/>
+      <use xlink:href="#tile" x="112" y="-28" color="#415cbe"/>
+      <use xlink:href="#tile" x="-140" y="-14" color="#344a92"/>
+      <use xlink:href="#tile" x="-84" y="-14" color="#506bda"/>
+      <use xlink:href="#cap" x="-28" y="-20"/>
+      <use xlink:href="#cap" x="28" y="-20"/>
+      <use xlink:href="#tile" x="84" y="-14" color="#627df2"/>
+      <use xlink:href="#tile" x="140" y="-14" color="#344a92"/>
+      <use xlink:href="#tile" x="-168" y="0" color="#506bda"/>
+      <use xlink:href="#tile" x="-112" y="0" color="#415cbe"/>
+      <use xlink:href="#tile" x="-56" y="0" color="#627df2"/>
+      <use xlink:href="#cap" x="0" y="-6"/>
+      <use xlink:href="#tile" x="56" y="0" color="#627df2"/>
+      <use xlink:href="#tile" x="112" y="0" color="#627df2"/>
+      <use xlink:href="#tile" x="168" y="0" color="#344a92"/>
+      <use xlink:href="#tile" x="-140" y="14" color="#627df2"/>
+      <use xlink:href="#tile" x="-84" y="14" color="#415cbe"/>
+      <use xlink:href="#cap" x="-28" y="8"/>
+      <use xlink:href="#cap" x="28" y="8"/>
+      <use xlink:href="#tile" x="84" y="14" color="#506bda"/>
+      <use xlink:href="#tile" x="140" y="14" color="#344a92"/>
+      <use xlink:href="#tile" x="-112" y="28" color="#344a92"/>
+      <use xlink:href="#cap" x="-56" y="22"/>
+      <use xlink:href="#tile" x="0" y="28" color="#92aaff"/>
+      <use xlink:href="#cap" x="56" y="22"/>
+      <use xlink:href="#tile" x="112" y="28" color="#506bda"/>
+      <use xlink:href="#cap" x="-84" y="36"/>
+      <use xlink:href="#tile" x="-28" y="42" color="#627df2"/>
+      <use xlink:href="#tile" x="28" y="42" color="#415cbe"/>
+      <use xlink:href="#cap" x="84" y="36"/>
+      <use xlink:href="#tile" x="-56" y="56" color="#415cbe"/>
+      <use xlink:href="#tile" x="0" y="56" color="#748bff"/>
+      <use xlink:href="#tile" x="56" y="56" color="#415cbe"/>
+      <use xlink:href="#tile" x="-28" y="70" color="#506bda"/>
+      <use xlink:href="#tile" x="28" y="70" color="#627df2"/>
+      <use xlink:href="#tile" x="0" y="84" color="#627df2"/>
+    </g>
+    <g transform="translate(65 56)" fill="#f7f9ff">
+      <path fill="url(#a)" d="M0 104 47 0h27L27 104Z"/>
+      <path fill="#d7e0ff" d="m74 0 46 104H92L60 31Z"/>
+      <path fill="#86ffe0" d="M54 66h17l-9 20H45z"/>
+      <path d="M129 29h28l15 22 15-22h27l-28.5 36.5L216 104h-28l-16-23-16 23h-28l30-38.5Z"/>
+      <path fill-rule="evenodd" d="M298 73h-55c1.8 10.1 9 15.5 20 15.5 8 0 14-2.7 20.2-8.4l12.1 12.5C287 102.2 275.7 106 262 106c-25 0-42-15.6-42-39.6C220 44 237 27 260 27c25 0 40 17.5 38 46Zm-54.8-14.3h32.9C274.8 50 269 44 260 44c-8.8 0-14.8 5.6-16.8 14.7Z"/>
+      <path d="M312 0h24v104h-24z"/>
+    </g>
+  </g>
+</svg>

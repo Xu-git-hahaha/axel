@@ -1,0 +1,430 @@
+// Image tensors are contiguous NHWC. Padding exists only in the
+// contraction workspace. No extra values enter the parameter table.
+#pragma OPENCL FP_CONTRACT OFF
+#pragma OPENCL EXTENSION cl_intel_bfloat16_conversions : enable
+typedef ushort bf;
+inline float wide(bf x){return as_float((uint)x<<16);}
+inline bf pack(float x){return intel_convert_bfloat16_as_ushort(x);}
+#define I ((uint)get_global_id(0))
+#define L ((uint)get_local_id(0))
+#define B ((uint)get_group_id(0))
+#define SIMD __attribute__((intel_reqd_sub_group_size(16)))
+
+SIMD kernel void pad_rows(global const bf *x,global bf *y,uint n,uint before,uint after) {
+    if(I<n)y[I]=I%after<before?x[I/after*before+I%after]:0;
+}
+// For narrow pixel formats, each subgroup owns a whole patch. Its
+// origin and clipping bounds are uniform across the subgroup.
+__attribute__((intel_reqd_sub_group_size(32)))
+kernel void patch_rows(global const bf *x,global bf *y,uint n,uint h,uint w,
+        uint oh,uint ow,uint c,uint k,uint stride,int pad,uint pitch) {
+    uint row=I/32,l=I%32;
+    if(row>=n/pitch)return;
+    uint batch=row/(oh*ow),base=batch*h*w*c;
+    int r=(int)(row/ow%oh*stride)-pad,s=(int)(row%ow*stride)-pad;
+    uint width=k*c;
+    for(uint a=l;a<pitch;a+=32) {
+        int i=r+(int)(a/width),j=s*(int)c+(int)(a%width);
+        y[row*pitch+a]=a<k*width && (uint)i<h && (uint)j<w*c?x[base+i*w*c+j]:0;
+    }
+}
+SIMD kernel void patches(global const bf *x,global bf *y,uint n,uint h,uint w,
+        uint oh,uint ow,uint c,uint k,uint stride,int pad,uint pitch) {
+    if(I>=n)return;
+    uint row=I/pitch,a=I%pitch,s=a/c;
+    int i=(int)(row/ow%oh*stride+s/k)-pad,j=(int)(row%ow*stride+s%k)-pad;
+    uint idx=((row/(oh*ow)*h+i)*w+j)*c+a%c;
+    y[I]=s<k*k && (uint)i<h && (uint)j<w?x[idx]:0;
+}
+// Unit-stride 3x3 neighborhoods on a power-of-two grid. Each input
+// vector owns one output per tap. Wrapping gives an exact permutation
+// at each tap, whose out-of-bounds positions receive zero padding.
+SIMD kernel void spread3(global const bf *x,global bf *y,uint n,uint h,uint w,uint c) {
+    uint p=I*8;
+    if(p>=n)return;
+    uint row=p>>ctz(c),r=(row>>ctz(w))&(h-1),t=row&(w-1);
+    uint start=row&~(h*w-1),channel=p&(c-1);
+    ushort8 v=vload8(I,x);
+    #pragma unroll
+    for(uint i=0;i<3;i++) {
+        uint a=r+1-i;
+        #pragma unroll
+        for(uint j=0;j<3;j++) {
+            uint b=t+1-j;
+            uint dst=start+(a&(h-1))*w+(b&(w-1));
+            vstore8(a<h && b<w?v:(ushort8)0,0,y+(dst*9+i*3+j)*c+channel);
+        }
+    }
+}
+// Visit valid output pixels in row-major order as in collect_patches8.
+SIMD kernel void gather3(global const bf *dy,global bf *dx,uint n,uint h,uint w,uint c) {
+    uint p=I*8;
+    if(p>=n)return;
+    uint row=p>>ctz(c),r=(row>>ctz(w))&(h-1),t=row&(w-1);
+    uint start=row&~(h*w-1),channel=p&(c-1);
+    float8 v=0.f;
+    #pragma unroll
+    for(uint i=0;i<3;i++) {
+        uint a=r+i-1;
+        #pragma unroll
+        for(uint j=0;j<3;j++) {
+            uint b=t+j-1;
+            uint src=start+(a&(h-1))*w+(b&(w-1));
+            ushort8 u=vload8(0,dy+(src*9+8-i*3-j)*c+channel);
+            if(a<h && b<w)v+=intel_convert_as_bfloat168_float8(u);
+        }
+    }
+    vstore8(intel_convert_bfloat168_as_ushort8(v),I,dx);
+}
+// Aligned channel blocks move eight adjacent BF16 features per lane.
+// Aligned channel vectors may use bit addressing on power-of-two
+// planes. Other image sizes use the ordinary quotient and remainder.
+SIMD kernel void aligned_patches(global const bf *x,global bf *y,uint n,uint h,uint w,
+        uint oh,uint ow,uint c,uint k,uint stride,int pad,uint pitch) {
+    uint p=I*8;
+    if(p>=n)return;
+    uint blocks=p>>ctz(c),row=k==3?blocks/9:blocks;
+    uint s=blocks-row*k*k;
+    int i=(int)(((row>>ctz(ow))&(oh-1))*stride+s/3)-pad;
+    int j=(int)((row&(ow-1))*stride+s%3)-pad;
+    uint b=row>>ctz(oh*ow);
+    uint pos=((b*h+i)*w+j)*c+(p&(c-1));
+    ushort8 a=(uint)i<h && (uint)j<w?vload8(0,x+pos):(ushort8)0;
+    vstore8(a,I,y);
+}
+SIMD kernel void patches8(global const bf *x,global bf *y,uint n,uint h,uint w,
+        uint oh,uint ow,uint c,uint k,uint stride,int pad,uint pitch) {
+    uint p=I*8;
+    if(p>=n)return;
+    uint row=p/pitch,a=p%pitch,s=a/c;
+    int i=(int)(row/ow%oh*stride+s/k)-pad,j=(int)(row%ow*stride+s%k)-pad;
+    uint idx=((row/(oh*ow)*h+i)*w+j)*c+a%c;
+    ushort8 z=s<k*k && (uint)i<h && (uint)j<w?vload8(0,x+idx):(ushort8)0;
+    vstore8(z,I,y);
+}
+// One channel vector per work-item. The reduction visits source
+// patches in the same row-major order as the scalar implementation.
+SIMD kernel void collect_patches8(global const bf *dy,global bf *dx,uint n,uint h,uint w,
+        uint oh,uint ow,uint c,uint k,uint stride,uint pad,uint pitch) {
+    uint p=I*8;
+    if(p>=n)return;
+    uint row=p/c,r=row/w%h+pad,t=row%w+pad;
+    uint i0=r<k?0:(r-k)/stride+1,j0=t<k?0:(t-k)/stride+1;
+    uint i1=min(oh,r/stride+1),j1=min(ow,t/stride+1);
+    uint base=row/(h*w)*oh*ow,channel=p%c;
+    float8 v=0.f;
+    for(uint i=i0;i<i1;++i)
+        for(uint j=j0;j<j1;++j) {
+            uint u=base+i*ow+j;
+            uint a=(r-i*stride)*k+t-j*stride;
+            v+=intel_convert_as_bfloat168_float8(vload8(0,dy+u*pitch+a*c+channel));
+        }
+    vstore8(intel_convert_bfloat168_as_ushort8(v),I,dx);
+}
+SIMD kernel void collect_patches(global const bf *dy,global bf *dx,uint n,uint h,uint w,
+        uint oh,uint ow,uint c,uint k,uint stride,uint pad,uint pitch) {
+    if(I>=n)return;
+    uint row=I/c,r=row/w%h+pad,t=row%w+pad;
+    uint i0=r<k?0:(r-k)/stride+1,j0=t<k?0:(t-k)/stride+1;
+    float v=0.f;
+    for(uint i=i0;i<=r/stride && i<oh;++i)
+        for(uint j=j0;j<=t/stride && j<ow;++j) {
+            uint u=(row/(h*w)*oh+i)*ow+j;
+            uint a=(r-i*stride)*k+t-j*stride;
+            v+=wide(dy[u*pitch+a*c+I%c]);
+        }
+    dx[I]=pack(v);
+}
+SIMD kernel void pool_max(global const bf *x,global bf *y,global uint *idx,
+        uint n,uint h,uint w,uint oh,uint ow,uint c,uint k,uint stride,int pad) {
+    if(I>=n)return;
+    uint row=I/c;
+    int r=(int)(row/ow%oh*stride)-pad,t=(int)(row%ow*stride)-pad;
+    float best=-INFINITY;
+    uint at=0;
+    for(int i=max(0,r);i<min((int)h,r+(int)k);i++)
+        for(int j=max(0,t);j<min((int)w,t+(int)k);j++){
+            uint a=((row/(oh*ow)*h+i)*w+j)*c+I%c;
+            float v=wide(x[a]);
+            if(v>best || isnan(v)){best=v;at=a;}
+        }
+    idx[I]=at;y[I]=pack(best);
+}
+SIMD kernel void pool_collect(global const bf *dy,global const uint *idx,global bf *dx,
+        uint n,uint h,uint w,uint oh,uint ow,uint c,uint k,uint stride,uint pad) {
+    if(I>=n)return;
+    uint row=I/c,r=row/w%h+pad,t=row%w+pad;
+    uint i0=r<k?0:(r-k)/stride+1,j0=t<k?0:(t-k)/stride+1;
+    float v=0.f;
+    for(uint i=i0;i<=r/stride && i<oh;++i)
+        for(uint j=j0;j<=t/stride && j<ow;++j){
+            uint a=((row/(h*w)*oh+i)*ow+j)*c+I%c;
+            if(idx[a]==I)v+=wide(dy[a]);
+        }
+    dx[I]=pack(v);
+}
+SIMD kernel void pool_collect8(global const bf *dy,global const uint *idx,global bf *dx,
+        uint n,uint h,uint w,uint oh,uint ow,uint c,uint k,uint stride,uint pad) {
+    uint p=I*8;
+    if(p>=n)return;
+    uint row=p/c,r=row/w%h+pad,t=row%w+pad;
+    uint i0=r<k?0:(r-k)/stride+1,j0=t<k?0:(t-k)/stride+1;
+    float8 v=0.f;
+    uint8 lane=p+(uint8)(0,1,2,3,4,5,6,7);
+    for(uint i=i0;i<=r/stride && i<oh;++i)
+        for(uint j=j0;j<=t/stride && j<ow;++j){
+            uint a=((row/(h*w)*oh+i)*ow+j)*c+p%c;
+            int8 found=vload8(0,idx+a)==lane;
+            float8 g=intel_convert_as_bfloat168_float8(vload8(0,dy+a));
+            v=select(v,v+g,found);
+        }
+    vstore8(intel_convert_bfloat168_as_ushort8(v),I,dx);
+}
+SIMD kernel void pool_mean(global const bf *x,global bf *y,uint n,uint c,uint area) {
+    if(I>=n)return;
+    uint start=I/c*area*c+I%c;
+    float v=0.f;
+    for(uint i=0;i<area;++i)v+=wide(x[start+i*c]);
+    y[I]=pack(v/area);
+}
+SIMD kernel void pool_mean_grad(global const bf *dy,global bf *dx,uint n,uint c,uint area) {
+    if(I<n)dx[I]=pack(wide(dy[I/(c*area)*c+I%c])/area);
+}
+SIMD kernel void relu_forward(global const bf *x,global bf *y,uint n) {
+    if(I<n)y[I]=wide(x[I])<=0.f?0:x[I];
+}
+SIMD kernel void relu_backward(global const bf *y,global const bf *dy,global bf *dx,uint n) {
+    if(I<n)dx[I]=y[I]==0?0:dy[I];
+}
+SIMD kernel void add_bias(global const bf *x,global const float *b,global bf *y,uint n,uint c) {
+    if(I<n)y[I]=pack(wide(x[I])+b[I%c]);
+}
+SIMD kernel void bias_grad(global const bf *dy,global float *db,uint rows,uint c,uint add) {
+    if(I>=c)return;
+    float v=0.f;
+    for(uint i=0;i<rows;++i)v+=wide(dy[i*c+I]);
+    db[I]=add?db[I]+v:v;
+}
+
+// One workgroup reduces a stripe of rows for 16 adjacent channels.
+// Center the forward moments before squaring. Backward uses the same
+// reduction order for dBeta and dGamma.
+SIMD kernel void bn_parts(global const bf *x,global const bf *dy,global float2 *parts,
+        global const float *mean,global const float *inv,uint rows,uint c,uint backward,
+        global const bf *out,global bf *term,uint relu,uint save) {
+    local float2 scratch[256];
+    uint col=B*16+L%16,lane=L/16,chunk=get_group_id(1);
+    uint start=chunk*256,stop=min(rows,start+256);
+    float2 s=0.f;
+    if(col<c){
+        float m=backward?mean[col]:wide(x[col]);
+        float r=backward?inv[col]:1.f;
+        for(uint i=start+lane;i<stop;i+=16) {
+            uint a=i*c+col;
+            float z=(wide(x[a])-m)*r;
+            float v=z;
+            if(backward){
+                bf u=relu && !out[a]?0:dy[a];
+                if(save)term[a]=u;
+                v=wide(u);
+            }
+            s.x+=v;
+            s.y=fma(v,z,s.y);
+        }
+    }
+    scratch[L]=s;
+    for(uint stride=128;stride>=16;stride/=2){
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if(L<stride)scratch[L]+=scratch[L+stride];
+    }
+    if(!lane && col<c)parts[chunk*c+col]=scratch[L];
+}
+// Complete stripes avoid masked iterations and permit independent sends.
+// The summation tree and the input order are shared with the tail path.
+inline void stripe_reduce(local float2 *buf,global float2 *parts,uint c,float2 s){
+    buf[L]=s;
+    #pragma unroll
+    for(uint step=256;step>=32;step>>=1) {
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if(L<step)buf[L]+=buf[L+step];
+    }
+    if(L<32)parts[get_group_id(1)*c+32*B+L]=buf[L];
+}
+inline float2 stat_row(global const bf *x,uint c,uint count) {
+    uint col=B*32+L%32,start=(get_group_id(1)*256+L/32)*c+col;
+    float2 s=0.f;
+    float origin=wide(x[col]);
+    #pragma unroll
+    for(uint i=0;i<count;i++){
+        float v=wide(x[start+i*16*c])-origin;
+        s.x+=v;s.y=fma(v,v,s.y);
+    }
+    return s;
+}
+__attribute__((intel_reqd_sub_group_size(32))) kernel void bn_stat(global const bf *x,global float2 *parts,uint c,uint rows) {
+    local float2 buf[512];
+    float2 s=rows==128?stat_row(x,c,8):stat_row(x,c,16);
+    stripe_reduce(buf,parts,c,s);
+}
+inline float2 diff_row(global const bf *x,global const bf *dy,
+        global const float *mean,global const float *inv,uint c,global const bf *out,
+        global bf *term,uint relu,uint save,uint count) {
+    uint col=B*32+L%32,start=(get_group_id(1)*256+L/32)*c+col;
+    float m=mean[col],r=inv[col];
+    float2 s=0.f;
+    bf v[16];
+    #pragma unroll
+    for(uint i=0;i<count;i++)v[i]=dy[start+i*16*c];
+    if(relu){
+        #pragma unroll
+        for(uint i=0;i<count;i++)if(!out[start+i*16*c])v[i]=0;
+    }
+    #pragma unroll
+    for(uint i=0;i<count;i++){
+        float z=(wide(x[start+i*16*c])-m)*r;
+        float g=wide(v[i]);
+        s.x+=g;s.y=fma(g,z,s.y);
+    }
+    if(save){
+        #pragma unroll
+        for(uint i=0;i<count;i++)term[start+i*16*c]=v[i];
+    }
+    return s;
+}
+__attribute__((intel_reqd_sub_group_size(32))) kernel void bn_diff(global const bf *x,global const bf *dy,global float2 *parts,
+        global const float *mean,global const float *inv,uint c,global const bf *out,
+        global bf *term,uint relu,uint save,uint rows) {
+    local float2 buf[512];
+    float2 s=rows==128?diff_row(x,dy,mean,inv,c,out,term,relu,save,8):
+                       diff_row(x,dy,mean,inv,c,out,term,relu,save,16);
+    stripe_reduce(buf,parts,c,s);
+}
+inline float2 join_bn(global const float2 *parts,uint chunks,uint c,uint col) {
+    float2 s=0.f;
+    #pragma unroll 8
+    for(uint i=0;i<chunks;i++)s+=parts[i*c+col];
+    return s;
+}
+// With only a few partial rows, complete the sum in each consumer.
+// A single writer publishes each channel's state. All lanes traverse
+// the partials in exactly the same order as the full reduction.
+SIMD kernel void bn_emit(global const bf *x,global const float2 *parts,global float *mean,
+        global float *inv,uint rows,uint c,uint chunks,float eps,global float *rm,
+        global float *rv,float momentum,uint track,global const float *gain,
+        global const float *bias,global bf *y,global const bf *skip,uint add,uint relu) {
+    uint span=(rows/4)*c;
+    if(I>=span)return;
+    uint j=I&(c-1);
+    float2 s=join_bn(parts,chunks,c,j)/convert_float(rows);
+    float m=wide(x[j])+s.x,v=fmax(fma(-s.x,s.x,s.y),0.f);
+    float r=1.f/sqrt(v+eps);
+    if(I<c) {
+        mean[j]=m;inv[j]=r;
+        if(track) {
+            rm[j]=(1.f-momentum)*rm[j]+momentum*m;
+            rv[j]=(1.f-momentum)*rv[j]+momentum*(v*rows/(rows-1));
+        }
+    }
+    #pragma unroll
+    for(uint a=0;a<4;a++){
+        uint p=I+a*span;
+        bf b=pack(fma((wide(x[p])-m)*r,gain[j],bias[j]));
+        if(add)b=pack(wide(b)+wide(skip[p]));
+        y[p]=relu && wide(b)<=0.f?0:b;
+    }
+}
+SIMD kernel void bn_emit_grad(global const float2 *parts,global float *dg,global float *db,
+        uint rows,uint c,uint chunks,uint addg,uint addb,global const bf *x,global const bf *dy,
+        global const float *gain,global const float *mean,global const float *inv,
+        global bf *dx,global const bf *out,uint relu) {
+    uint span=(rows/4)*c;
+    if(I>=span)return;
+    uint j=I&(c-1);
+    float2 total=join_bn(parts,chunks,c,j);
+    if(I<c) {
+        db[j]=addb?db[j]+total.x:total.x;
+        dg[j]=addg?dg[j]+total.y:total.y;
+    }
+    float2 s=total/convert_float(rows);
+    float m=mean[j],r=inv[j],scale=gain[j]*r;
+    #pragma unroll
+    for(uint a=0;a<4;a++){
+        uint p=I+a*span;
+        float h=(wide(x[p])-m)*r;
+        float v=relu && !out[p]?0.f:wide(dy[p]);
+        dx[p]=pack((v-s.x-h*s.y)*scale);
+    }
+}
+SIMD kernel void bn_finish(global const bf *x,global const float2 *parts,global float *mean,
+        global float *inv,uint rows,uint c,uint chunks,float eps,global float *rm,
+        global float *rv,float momentum,uint track) {
+    if(I>=c)return;
+    float2 s=join_bn(parts,chunks,c,I)/convert_float(rows);
+    float m=wide(x[I])+s.x,v=fmax(fma(-s.x,s.x,s.y),0.f);
+    mean[I]=m;inv[I]=1.f/sqrt(v+eps);
+    if(track){
+        rm[I]=(1.f-momentum)*rm[I]+momentum*m;
+        rv[I]=(1.f-momentum)*rv[I]+momentum*(v*rows/(rows-1));
+    }
+}
+// Several spatial rows share one channel's state. Issue independent
+// reads without changing the arithmetic within any element.
+SIMD kernel void bn_apply_rows(global const bf *x,global const float *gain,global const float *bias,
+        global const float *mean,global const float *inv,global bf *y,uint n,uint c,
+        global const bf *residual,uint skip,uint relu) {
+    uint span=n/8;
+    if(I>=span)return;
+    uint j=I&(c-1);
+    float m=mean[j],r=inv[j],g=gain[j],b=bias[j];
+    #pragma unroll
+    for(uint a=0;a<8;a++) {
+        uint p=I+a*span;
+        bf v=pack(fma((wide(x[p])-m)*r,g,b));
+        if(skip)v=pack(wide(v)+wide(residual[p]));
+        y[p]=relu && wide(v)<=0.f?0:v;
+    }
+}
+SIMD kernel void bn_dx_rows(global const bf *x,global const bf *dy,global const float *gain,
+        global const float *mean,global const float *inv,global const float2 *sums,
+        global bf *dx,uint n,uint c,global const bf *out,uint relu) {
+    uint span=n/8;
+    if(I>=span)return;
+    uint j=I&(c-1);
+    float m=mean[j],r=inv[j],scale=gain[j]*r;
+    float2 s=sums[j];
+    #pragma unroll
+    for(uint a=0;a<8;a++) {
+        uint p=I+a*span;
+        float h=(wide(x[p])-m)*r;
+        float v=relu && !out[p]?0.f:wide(dy[p]);
+        dx[p]=pack((v-s.x-h*s.y)*scale);
+    }
+}
+SIMD kernel void bn_apply(global const bf *x,global const float *gain,global const float *bias,
+        global const float *mean,global const float *inv,global bf *y,uint n,uint c,
+        global const bf *residual,uint skip,uint relu) {
+    if(I>=n)return;
+    uint j=(c&(c-1))==0?I&(c-1):I%c;
+    // Retain both BF16 boundaries before the optional activation.
+    bf v=pack(fma((wide(x[I])-mean[j])*inv[j],gain[j],bias[j]));
+    if(skip)v=pack(wide(v)+wide(residual[I]));
+    y[I]=relu && wide(v)<=0.f?0:v;
+}
+SIMD kernel void bn_sums(global const float2 *parts,global float2 *sums,global float *dg,
+        global float *db,uint rows,uint c,uint chunks,uint addg,uint addb) {
+    if(I>=c)return;
+    float2 s=join_bn(parts,chunks,c,I);
+    sums[I]=s/convert_float(rows);
+    db[I]=addb?db[I]+s.x:s.x;
+    dg[I]=addg?dg[I]+s.y:s.y;
+}
+SIMD kernel void bn_dx(global const bf *x,global const bf *dy,global const float *gain,
+        global const float *mean,global const float *inv,global const float2 *sums,
+        global bf *dx,uint n,uint c,global const bf *out,uint relu) {
+    if(I>=n)return;
+    uint j=(c&(c-1))==0?I&(c-1):I%c;
+    float h=(wide(x[I])-mean[j])*inv[j];
+    float2 s=sums[j];
+    float v=relu && !out[I]?0.f:wide(dy[I]);
+    dx[I]=pack((v-s.x-h*s.y)*(gain[j]*inv[j]));
+}

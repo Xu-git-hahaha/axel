@@ -1,0 +1,16 @@
+/build/
+*.o
+*.a
+*.bin
+*.log
+*.csv
+!benchmarks/results/*/*/*.csv
+*.i32
+*.f32
+*.parquet
+*.pt
+*.zip
+__pycache__/
+*.pyc
+/tokenizer.json
+/cifar-10-batches-bin/
