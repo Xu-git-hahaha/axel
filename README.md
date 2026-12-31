@@ -2,32 +2,11 @@
 
 # Axel
 
-**Single-GPU BF16 training on Intel Arc Pro B70.** Build a fixed-shape model in C++17. Axel records the forward pass, reverse-mode gradients, clipping and parameter update into a Level Zero command list for replay.
+**Axel is a general-purpose training engine for Intel GPUs.** [Define your model and loss in C++17](examples/train.cpp), choose AdamW, SGD or Muon, and call `Tape::step()` for each batch. Axel uses automatic differentiation to build the backward pass and records the full training step, including gradient clipping and parameter updates, for replay through Level Zero.
+
+The current release supports fixed-shape BF16 training on a single Intel Arc Pro B70. In [four 32-step benchmarks](#training-throughput) spanning ResNet-50 image classification and Qwen4 1B pretraining, Axel delivered 81.64% to 105.64% of the throughput measured with PyTorch on an RTX 4090.
 
 [简体中文](README.zh-CN.md) · [Download dev.17](https://github.com/Xu-git-hahaha/axel/releases/tag/v0.12.0-dev.17) · [Run a benchmark](benchmarks/README.md) · [Inspect the measurements](benchmarks/results/README.md)
-
-## Training throughput
-
-| Workload | Optimizer | B70 · Axel | RTX 4090 · PyTorch | B70 / 4090 |
-|:--|:--|--:|--:|--:|
-| ResNet-50 · CIFAR-10 | AdamW | 26,288.17 images/s | 25,948.49 images/s | **101.31%** |
-| ResNet-50 · CIFAR-10 | SGD | 27,360.19 images/s | 25,898.24 images/s | **105.64%** |
-| Qwen4 1B · FineWeb | AdamW | 9,307.52 tokens/s | 11,400.85 tokens/s | **81.64%** |
-| Qwen4 1B · FineWeb | Muon | 4,526.67 tokens/s | 4,458.86 tokens/s | **101.52%** |
-
-These are **32-step training windows** on two different systems. Throughput uses steps 6–32 and includes input copies, forward and backward passes, clipping, the optimizer and synchronized metric reads. ResNet-50 uses **32×32** images at batch 128. Qwen4 uses one 1,024-token sequence per step.
-
-Axel's ResNet-50 rates pool three trials. The other rates use one trace each. The RTX references came from earlier optimized graph runs. Small leads may fall within run-to-run variation. See [timing definitions, hardware and caveats](benchmarks/README.md#measurement-protocol).
-
-## Training loss
-
-All 32 steps are shown without smoothing. The lower plots show the signed difference at each step. The two devices follow similar trends with **different numerical trajectories**. These runs do not establish final accuracy or long-run convergence.
-
-![ResNet-50 cross-entropy and signed loss difference on CIFAR-10](benchmarks/results/resnet50.svg)
-
-![Qwen4 total training loss and signed difference on FineWeb](benchmarks/results/qwen4.svg)
-
-On B70, the logged loss, pre-clip gradient norm and learning rate match earlier Axel versions at every step for all four configurations. [Inspect the per-step CSVs](benchmarks/results/README.md) or check the artifacts locally with `python3 benchmarks/report.py --check`. This check needs only the Python standard library.
 
 ## Build and run
 
@@ -58,6 +37,29 @@ The [benchmark guide](benchmarks/README.md) covers inputs, initialization, optim
 - [Vision operations](src/vision.cpp) use NHWC data and can fuse batch normalization, a residual addition and ReLU while preserving the two BF16 rounding points.
 - [Optimizers](src/train.cpp) support AdamW, momentum SGD and Muon. Gradient norm grouping preserves tile order. The language example uses compact storage for eligible parameters.
 - [Device code](native/) combines Xe2 instructions emitted through nGEN with offline-compiled OpenCL C. The runtime is single-device and does not implement distributed training.
+
+## Training throughput
+
+| Workload | Optimizer | B70 · Axel | RTX 4090 · PyTorch | B70 / 4090 |
+|:--|:--|--:|--:|--:|
+| ResNet-50 · CIFAR-10 | AdamW | 26,288.17 images/s | 25,948.49 images/s | **101.31%** |
+| ResNet-50 · CIFAR-10 | SGD | 27,360.19 images/s | 25,898.24 images/s | **105.64%** |
+| Qwen4 1B · FineWeb | AdamW | 9,307.52 tokens/s | 11,400.85 tokens/s | **81.64%** |
+| Qwen4 1B · FineWeb | Muon | 4,526.67 tokens/s | 4,458.86 tokens/s | **101.52%** |
+
+These are **32-step training windows** on two different systems. Throughput uses steps 6–32 and includes input copies, forward and backward passes, clipping, the optimizer and synchronized metric reads. ResNet-50 uses **32×32** images at batch 128. Qwen4 uses one 1,024-token sequence per step.
+
+Axel's ResNet-50 rates pool three trials. The other rates use one trace each. The RTX references came from earlier optimized graph runs. Small leads may fall within run-to-run variation. See [timing definitions, hardware and caveats](benchmarks/README.md#measurement-protocol).
+
+## Training loss
+
+All 32 steps are shown without smoothing. The lower plots show the signed difference at each step. The two devices follow similar trends with **different numerical trajectories**. These runs do not establish final accuracy or long-run convergence.
+
+![ResNet-50 cross-entropy and signed loss difference on CIFAR-10](benchmarks/results/resnet50.svg)
+
+![Qwen4 total training loss and signed difference on FineWeb](benchmarks/results/qwen4.svg)
+
+On B70, the logged loss, pre-clip gradient norm and learning rate match earlier Axel versions at every step for all four configurations. [Inspect the per-step CSVs](benchmarks/results/README.md) or check the artifacts locally with `python3 benchmarks/report.py --check`. This check needs only the Python standard library.
 
 ## License
 

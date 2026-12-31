@@ -114,14 +114,15 @@ def plot(task, series):
         ("qwen4", "adamw"): (5, 13, .012),
         ("qwen4", "muon"): (9, 13, .005),
     }
-    mint, gold, white, muted, grid = "#62f2ce", "#ffb65e", "#f2f6ff", "#b7c6e3", "#2a3c59"
+    blue, orange = "#003F88", "#C6530B"
+    ink, muted, grid = "#18202B", "#475569", "#DCE3EB"
     svg = ['<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="588" viewBox="0 0 1200 588" '
            'role="img" aria-labelledby="title description">',
            f'<title id="title">{title} · training loss</title>',
-           '<desc id="description">All 32 training steps. Solid mint shows Axel on B70. '
+           '<desc id="description">All 32 training steps. Solid blue shows Axel on B70. '
            'Dashed orange shows RTX 4090. Lower panels subtract RTX loss from B70 loss.</desc>',
-           '<rect width="1200" height="588" rx="18" fill="#0c162b"/>',
-           '<g font-family="DejaVu Sans,Arial,sans-serif" fill="#f2f6ff">']
+           '<rect width="1200" height="588" rx="18" fill="#FFFFFF"/>',
+           '<g font-family="DejaVu Sans,Arial,sans-serif">']
 
     def text(x, y, label, size=16, fill=muted, weight=400, anchor="start"):
         svg.append(f'<text x="{x:g}" y="{y:g}" text-anchor="{anchor}" font-size="{size}" '
@@ -131,11 +132,11 @@ def plot(task, series):
         svg.append(f'<line x1="{x1:g}" y1="{y1:g}" x2="{x2:g}" y2="{y2:g}" stroke="{color}" '
                    f'stroke-width="{width}" stroke-dasharray="{dash}"/>')
 
-    text(36, 48, title, 26, white, 700)
+    text(36, 48, title, 26, ink, 700)
     text(36, 78, "Training loss   /   32 steps   /   no smoothing", 17)
-    for x, name, color, dash in [(703, "B70 · Axel", mint, "none"), (932, "RTX 4090", gold, "8 5")]:
+    for x, name, color, dash in [(703, "B70 · Axel", blue, "none"), (932, "RTX 4090", orange, "8 5")]:
         line(x, 45, x + 48, 45, color, 3.5, dash)
-        text(x + 61, 51, name, 18, white, 600)
+        text(x + 61, 51, name, 18, ink, 600)
     line(36, 99, 1164, 99)
     for index, opt in enumerate(opts):
         data = series[opt]
@@ -148,7 +149,7 @@ def plot(task, series):
         x = lambda i: left + i * width / (STEPS - 1)
         y = lambda value: 345 - 177 * (value - lo) / (hi - lo)
         gap = lambda value: 459 - 48 * value / bound
-        text(left, 136, LABELS[opt], 22, white, 700)
+        text(left, 136, LABELS[opt], 22, ink, 700)
         text(right, 135, f"Mean |gap|  {data['mae']:.5f}", 16, muted, 400, "end")
         for j in range(5):
             value = lo + j * (hi - lo) / 4
@@ -158,16 +159,16 @@ def plot(task, series):
             line(x(i), 168, x(i), 345)
             line(x(i), 411, x(i), 507)
             text(x(i), 539, i + 1, anchor="middle")
-        for key, color, dash in [("a", mint, "none"), ("b", gold, "7 5")]:
+        for key, color, dash in [("a", blue, "none"), ("b", orange, "7 5")]:
             pts = " ".join(f"{x(i):.2f},{y(v):.2f}" for i, v in enumerate(data[key]))
             svg.append(f'<polyline points="{pts}" fill="none" stroke="{color}" stroke-width="3.2" '
                        f'stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="{dash}"/>')
-        text(left, 386, "Loss gap   /   B70 − RTX 4090", 17, white, 600)
+        text(left, 386, "Loss gap   /   B70 − RTX 4090", 17, ink, 600)
         for value in (bound, 0, -bound):
-            line(left, gap(value), right, gap(value), "#849abb" if value == 0 else grid)
+            line(left, gap(value), right, gap(value), "#8494A7" if value == 0 else grid)
             text(left - 14, gap(value) + 5, f"{value:+g}" if value else "0", 15, anchor="end")
         for i, value in enumerate(data["diff"]):
-            line(x(i), 459, x(i), gap(value), mint if value >= 0 else gold, 7)
+            line(x(i), 459, x(i), gap(value), blue if value >= 0 else orange, 7)
         text(left + width / 2, 568, "Training step", anchor="middle")
     return "\n".join(svg + ["</g></svg>", ""])
 
