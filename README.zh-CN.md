@@ -4,9 +4,9 @@
 
 **Axel 是面向 Intel GPU 的通用训练引擎。** 用 C++17 [定义模型和损失函数](examples/train.cpp)，选择 AdamW、SGD 或 Muon，每个批次调用一次 `Tape::step()`。Axel 通过自动微分构建反向传播计算图，把前向计算、反向传播、梯度裁剪和参数更新记录到同一份 Level Zero 命令列表中，后续批次直接重放。
 
-Axel 1.1 支持在单张 Intel Arc Pro B70 上进行通用 BF16 训练与评估，涵盖多 `Tape` 形状分桶共享 `Optimizer`、多文档变长序列打包（`doc_ids` 与动态 `pos_ids` RoPE）、N 维张量视图与四维轴置换，以及支持 `> INT32_MAX` 超大虚拟词表矩阵的分块融合 `linear_token_loss`。我们用 ResNet-50 做图像分类，用 Qwen4 1B 做语言模型预训练：在[四组 32 步端到端对照测试](#单卡训练实测)中，Axel 吞吐量达到 RTX 4090 上 PyTorch 实测值的 81.63% 至 105.88%，并在 [1,024 步持续长测](#1024-步持续训练长测)中保持稳定吞吐与收敛。
+Axel 1.2 支持在单张 Intel Arc Pro B70 上进行通用 BF16 训练与评估，新增静态图反向拓扑生命周期梯度显存池（支持 `Tensor::retain_grad`）、`32×32` 三态块级跳过 `FlashAttention`（覆盖稀疏/滑动窗口掩码与 `doc_ids` 多文档变长打包）、全并行 XMX `index_mask`（支持任意长度与 4K+ 上下文）、任意分辨率 `3×3` `spread3_general`/`gather3_general` 与 `> 64 MB` 流式 `im2col`、最高 32 平面硬件感知动态 Split-K，以及零 `FP32 dw_accum` 自动分块 `linear_token_loss`。我们用 ResNet-50 做图像分类，用 Qwen4 1B 做语言模型预训练：在[四组 32 步端到端对照测试](#单卡训练实测)中，Axel 吞吐量达到 RTX 4090 上 PyTorch 实测值的 81.54% 至 109.31%，并在 [1,024 步持续长测](#1024-步持续训练长测)中保持稳定吞吐与收敛。
 
-[English](README.md) · [发布包 v1.1.0](https://github.com/Xu-git-hahaha/axel/releases/tag/v1.1.0) · [B70 测试脚本](benchmarks/run_b70.py) · [逐步数据与计算方法](benchmarks/README.md)
+[English](README.md) · [发布包 v1.2.0](https://github.com/Xu-git-hahaha/axel/releases/tag/v1.2.0) · [B70 测试脚本](benchmarks/run_b70.py) · [逐步数据与计算方法](benchmarks/README.md)
 
 ## 构建与运行
 
@@ -30,12 +30,12 @@ build/train muon 6
 
 ## 单卡训练实测
 
-| 训练任务 | 优化器 | B70 · Axel 1.1 | RTX 4090 · PyTorch | B70 / 4090 |
+| 训练任务 | 优化器 | B70 · Axel 1.2 | RTX 4090 · PyTorch | B70 / 4090 |
 |:--|:--|--:|--:|--:|
-| ResNet-50 · CIFAR-10 | AdamW | 26,232.11 图/秒 | 25,948.49 图/秒 | **101.09%** |
-| ResNet-50 · CIFAR-10 | SGD | 27,422.04 图/秒 | 25,898.24 图/秒 | **105.88%** |
-| Qwen4 1B · FineWeb | AdamW | 9,306.84 tokens/s | 11,400.85 tokens/s | **81.63%** |
-| Qwen4 1B · FineWeb | Muon | 4,523.65 tokens/s | 4,458.86 tokens/s | **101.45%** |
+| ResNet-50 · CIFAR-10 | AdamW | 26,932.34 图/秒 | 25,948.49 图/秒 | **103.79%** |
+| ResNet-50 · CIFAR-10 | SGD | 28,308.37 图/秒 | 25,898.24 图/秒 | **109.31%** |
+| Qwen4 1B · FineWeb | AdamW | 9,296.59 tokens/s | 11,400.85 tokens/s | **81.54%** |
+| Qwen4 1B · FineWeb | Muon | 4,472.66 tokens/s | 4,458.86 tokens/s | **100.31%** |
 
 使用 BF16。每项截取前 32 步，吞吐按第 6 至 32 步的总工作量除以总训练时间计算。ResNet-50 使用原始 32×32 图像，batch 128，B70 合并三次运行。Qwen4 按 1×1024 从零训练。其余各项只有一次记录。两台机器分开测试，4090 使用此前保存的优化版记录。接近持平的差距需要更多独立测试确认。
 
@@ -43,8 +43,8 @@ build/train muon 6
 
 | 训练任务 | 优化器 | 持续吞吐（第 6–1,024 步） | 平均单步耗时 | 第 1 步损失 | 第 512 步损失 | 第 1,024 步损失 |
 |:--|:--|--:|--:|--:|--:|--:|
-| ResNet-50 · CIFAR-10 | AdamW | 26,295.32 图/秒 | 4.87 ms | 2.552857 | 0.913825 | 0.236331 |
-| ResNet-50 · CIFAR-10 | SGD | 27,058.03 图/秒 | 4.73 ms | 2.552857 | 2.256922 | 2.025882 |
+| ResNet-50 · CIFAR-10 | AdamW | 26,996.55 图/秒 | 4.74 ms | 2.552857 | 0.913825 | 0.236331 |
+| ResNet-50 · CIFAR-10 | SGD | 28,368.09 图/秒 | 4.51 ms | 2.552857 | 2.256922 | 2.025882 |
 | Qwen4 1B · FineWeb | AdamW | 9,234.11 tokens/s | 110.89 ms | 12.528058 | 6.512765 | 6.424461 |
 | Qwen4 1B · FineWeb | Muon | 4,437.49 tokens/s | 230.76 ms | 12.528058 | 6.455682 | 6.363317 |
 

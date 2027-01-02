@@ -76,6 +76,53 @@ SIMD kernel void gather3(global const bf *dy,global bf *dx,uint n,uint h,uint w,
     }
     vstore8(intel_convert_bfloat168_as_ushort8(v),I,dx);
 }
+// Resolution-agnostic unit-stride 3x3 spread & gather for arbitrary H, W (e.g. 224, 112, 56, 28, 14, 7)
+// and any 32-aligned channel count C. Modular translation (r + h + 1 - i) % h is a bijection on [0, h)
+// for every tap i in {0, 1, 2}, reading each input pixel once (9x fewer global reads than patches8).
+SIMD kernel void spread3_general(global const bf *x,global bf *y,uint n,uint h,uint w,uint c) {
+    uint p=I*8;
+    if(p>=n)return;
+    uint row=p/c,channel=p-row*c;
+    uint hw=h*w,batch=row/hw,rem=row-batch*hw;
+    uint r=rem/w,t=rem-r*w,start=batch*hw;
+    ushort8 v=vload8(I,x);
+    #pragma unroll
+    for(uint i=0;i<3;i++) {
+        uint a_raw=r+1u-i;
+        uint wa=(r+h+1u-i)%h;
+        #pragma unroll
+        for(uint j=0;j<3;j++) {
+            uint b_raw=t+1u-j;
+            uint wb=(t+w+1u-j)%w;
+            uint dst=start+wa*w+wb;
+            vstore8((a_raw<h && b_raw<w)?v:(ushort8)0,0,y+((size_t)(dst*9u+i*3u+j)*c+channel));
+        }
+    }
+}
+SIMD kernel void gather3_general(global const bf *dy,global bf *dx,uint n,uint h,uint w,uint c) {
+    uint p=I*8;
+    if(p>=n)return;
+    uint row=p/c,channel=p-row*c;
+    uint hw=h*w,batch=row/hw,rem=row-batch*hw;
+    uint r=rem/w,t=rem-r*w,start=batch*hw;
+    float8 v=0.f;
+    #pragma unroll
+    for(uint i=0;i<3;i++) {
+        uint a_raw=r+i-1u;
+        if(a_raw<h) {
+            #pragma unroll
+            for(uint j=0;j<3;j++) {
+                uint b_raw=t+j-1u;
+                if(b_raw<w) {
+                    uint src=start+a_raw*w+b_raw;
+                    ushort8 u=vload8(0,dy+((size_t)(src*9u+8u-i*3u-j)*c+channel));
+                    v+=intel_convert_as_bfloat168_float8(u);
+                }
+            }
+        }
+    }
+    vstore8(intel_convert_bfloat168_as_ushort8(v),I,dx);
+}
 // Aligned channel blocks move eight adjacent BF16 features per lane.
 // Aligned channel vectors may use bit addressing on power-of-two
 // planes. Other image sizes use the ordinary quotient and remainder.

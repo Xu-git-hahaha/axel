@@ -2205,3 +2205,16 @@ GROUP kernel void where_bwd(global const uchar* cond, global const bf* dy, globa
     }
     dt[ti] = accum ? narrow(widen(dt[ti]) + rounded(sum)) : narrow(sum);
 }
+
+// Fast GPU-side token/class ID range validation (sets bad_flag[0] = 1 on any out-of-range entry).
+GROUP kernel void check_id_bounds(global const int* ids, global uint* bad_flag,
+                                  uint count, int min_val, int classes) {
+    uint bad = 0;
+    uint step = get_global_size(0);
+    for (uint i = IDX; i < count; i += step) {
+        int v = ids[i];
+        if (v < min_val || v >= classes) bad = 1u;
+    }
+    if (sub_group_any(bad != 0u) && get_sub_group_local_id() == 0)
+        atomic_or(bad_flag, 1u);
+}

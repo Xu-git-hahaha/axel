@@ -76,7 +76,10 @@ namespace axel {
 Tensor& Tape::view(Tensor& x,int columns) {
     check(x);
     if(columns<=0 || x.size()%columns)throw std::invalid_argument("Incompatible view");
-    return tensors.emplace_back(Tensor{x.size()/columns,columns,x.data,x.grad,x.requires_grad,this});
+    auto& alias=tensors.emplace_back(Tensor{x.size()/columns,columns,x.data,x.grad,x.requires_grad,this});
+    alias.grad_owner=x.grad_owner?x.grad_owner:&x;
+    alias.poolable_grad=false;
+    return alias;
 }
 
 Tensor& Tape::flash_attention(Tensor& q,Tensor& k,Tensor& v,int t,int d,bool causal,
@@ -103,11 +106,16 @@ Tensor& Tape::flash_attention(Tensor& q,Tensor& k,Tensor& v,int t,int d,bool cau
     const char* suffix=d<=64?"64":(d<=128?"128":"256");
     uint32_t wg_threads=(d<=128)?128u:64u;
     uint32_t tile_rows=(d<=128)?64u:32u;
+    uint32_t n32=divup(uint32_t(t),32u);
+    uint8_t* tile_map=fast_xmx?saved_array<uint8_t>(size_t(batch)*n32*n32):nullptr;
     if(fast_xmx) {
+        graph.emit(device.kernel("attention","build_flash_tile_mask",256),
+                   {n32,n32,uint32_t(batch)},
+                   mask_arg,doc_arg,tile_map,uint32_t(t),n32,is_causal,has_mask,has_docs);
         std::string fname=std::string("flash_attn_fwd")+suffix;
         graph.emit(device.kernel("attention",fname,wg_threads),{divup(uint32_t(t),tile_rows),uint32_t(bh)},
-                   q.data,k.data,v.data,mask_arg,doc_arg,y.data,lse,
-                   uint32_t(t),uint32_t(d),uint32_t(h),uint32_t(kv),scale,is_causal,has_mask,has_docs);
+                   q.data,k.data,v.data,mask_arg,doc_arg,tile_map,y.data,lse,
+                   uint32_t(t),uint32_t(d),uint32_t(h),uint32_t(kv),n32,scale,is_causal,has_mask,has_docs);
     } else {
         graph.emit(device.kernel("attention","flash_attn_fwd_general",16),{uint32_t(t),uint32_t(bh)},
                    q.data,k.data,v.data,mask_arg,y.data,lse,
@@ -115,7 +123,7 @@ Tensor& Tape::flash_attention(Tensor& q,Tensor& k,Tensor& v,int t,int d,bool cau
     }
     if(need_grad) {
         vjp.emplace_back([=,&q,&k,&v,&y] {
-            if(!y.requires_grad || !written.count(y.grad))return;
+            if(!y.requires_grad || !y.grad || !written.count(y.grad))return;
             auto dsum=graph.temporary<float>(55,size_t(bh)*t);
             graph.emit(device.kernel("attention","flash_bwd_prep",64),
                        {divup(uint32_t(q.rows*h*16),64u)},
@@ -125,8 +133,8 @@ Tensor& Tape::flash_attention(Tensor& q,Tensor& k,Tensor& v,int t,int d,bool cau
                 if(fast_xmx) {
                     std::string qname=std::string("flash_attn_bwd_dq")+suffix;
                     graph.emit(device.kernel("attention",qname,wg_threads),{divup(uint32_t(t),tile_rows),uint32_t(bh)},
-                               q.data,k.data,v.data,y.grad,mask_arg,doc_arg,lse,dsum,dq,
-                               uint32_t(t),uint32_t(d),uint32_t(h),uint32_t(kv),scale,is_causal,has_mask,has_docs);
+                               q.data,k.data,v.data,y.grad,mask_arg,doc_arg,tile_map,lse,dsum,dq,
+                               uint32_t(t),uint32_t(d),uint32_t(h),uint32_t(kv),n32,scale,is_causal,has_mask,has_docs);
                 } else {
                     graph.emit(device.kernel("attention","flash_attn_bwd_dq_general",16),
                                {uint32_t(t),uint32_t(bh)},
@@ -148,8 +156,8 @@ Tensor& Tape::flash_attention(Tensor& q,Tensor& k,Tensor& v,int t,int d,bool cau
                         float* dv_part=wv?graph.temporary<float>(57,size_t(rep)*kv_elems):dsum;
                         graph.emit(device.kernel("attention",kvname,wg_threads),
                                    {divup(uint32_t(t),tile_rows),uint32_t(bh)},
-                                   q.data,k.data,v.data,y.grad,mask_arg,doc_arg,lse,dsum,dk_part,dv_part,
-                                   uint32_t(t),uint32_t(d),uint32_t(h),uint32_t(kv),scale,is_causal,has_mask,has_docs,
+                                   q.data,k.data,v.data,y.grad,mask_arg,doc_arg,tile_map,lse,dsum,dk_part,dv_part,
+                                   uint32_t(t),uint32_t(d),uint32_t(h),uint32_t(kv),n32,scale,is_causal,has_mask,has_docs,
                                    wk,wv,1u,uint32_t(kv_elems));
                         auto reduce_gqa=[&](const float* src,BF16* dst) {
                             if(kv_elems%4==0 && uintptr_t(dst)%8==0)
@@ -164,8 +172,8 @@ Tensor& Tape::flash_attention(Tensor& q,Tensor& k,Tensor& v,int t,int d,bool cau
                     } else {
                         graph.emit(device.kernel("attention",kvname,wg_threads),
                                    {divup(uint32_t(t),tile_rows),uint32_t(batch*kv)},
-                                   q.data,k.data,v.data,y.grad,mask_arg,doc_arg,lse,dsum,dk,dv,
-                                   uint32_t(t),uint32_t(d),uint32_t(h),uint32_t(kv),scale,is_causal,has_mask,has_docs,
+                                   q.data,k.data,v.data,y.grad,mask_arg,doc_arg,tile_map,lse,dsum,dk,dv,
+                                   uint32_t(t),uint32_t(d),uint32_t(h),uint32_t(kv),n32,scale,is_causal,has_mask,has_docs,
                                    wk,wv,0u,uint32_t(kv_elems));
                     }
                 } else {
@@ -279,8 +287,8 @@ std::pair<Tensor&,Tensor&> Tape::split(Tensor& x,int width,int left) {
     graph.emit(kernel,grid,x.data,a.data,b.data,x.size(),width,left,0u);
     vjp.emplace_back([=,&a,&b,&x] {
         if(!x.requires_grad || (!written.count(a.grad)&&!written.count(b.grad)))return;
-        if(!written.count(a.grad))graph.clear(a.grad,size_t(a.size())*2);
-        if(!written.count(b.grad))graph.clear(b.grad,size_t(b.size())*2);
+        if(!written.count(a.grad)){ensure_grad(a);graph.clear(a.grad,size_t(a.size())*2);}
+        if(!written.count(b.grad)){ensure_grad(b);graph.clear(b.grad,size_t(b.size())*2);}
         auto dst=destination(x);
         graph.emit(kernel,grid,dst,a.grad,b.grad,x.size(),width,left,1u);
         receive(x,dst);
@@ -398,12 +406,29 @@ std::pair<const uint8_t*,const float*> Tape::index_mask(Tensor& q,Tensor& k,Tens
         auto mask=saved_array<uint8_t>(size_t(rows)*t);
         auto target=saved_array<float>(groups),logp=saved_array<float>(groups);
         auto dots=saved_array<float>(size_t(groups)*ih);
-        // Online O(T * g) causal teacher pooling across arbitrary sequence lengths (4k/8k+/non-pow2) & head widths.
-        dispatch("index_teacher_general",64,{uint32_t(rows)},
-                 q.data,k.data,target,uint32_t(t),uint32_t(h),uint32_t(kv),uint32_t(d),uint32_t(f),normal);
-        uint32_t total_dots=uint32_t(size_t(groups)*ih);
-        dispatch("index_dots_general",256,{divup(total_dots,256u)},
-                 iq.data,ik.data,dots,total_dots,uint32_t(t),uint32_t(g),uint32_t(ih),uint32_t(w));
+        // XMX DPAS 128-thread online-softmax teacher pooling for D <= 128, scalar fallback for D > 128.
+        if(d<=128) {
+            const char* tname=(d<=64)?"index_teacher_xmx64":"index_teacher_xmx128";
+            bool split_h=(h>1 && size_t(h)*size_t(groups)<=(64ULL<<20));
+            if(split_h) {
+                float* t_planes=graph.temporary<float>(74,size_t(h)*size_t(groups));
+                dispatch(tname,128,{divup(uint32_t(t),64u),uint32_t(batch*h)},
+                         q.data,k.data,t_planes,uint32_t(t),uint32_t(h),uint32_t(kv),uint32_t(d),uint32_t(f),
+                         normal,1u,uint32_t(groups));
+                dispatch("reduce_f32_planes",256,{divup(uint32_t(groups),256u)},
+                         t_planes,target,uint32_t(groups),uint32_t(h));
+            } else {
+                dispatch(tname,128,{divup(uint32_t(t),64u),uint32_t(batch)},
+                         q.data,k.data,target,uint32_t(t),uint32_t(h),uint32_t(kv),uint32_t(d),uint32_t(f),
+                         normal,0u,uint32_t(groups));
+            }
+        } else {
+            dispatch("index_teacher_general",64,{uint32_t(rows)},
+                     q.data,k.data,target,uint32_t(t),uint32_t(h),uint32_t(kv),uint32_t(d),uint32_t(f),normal);
+        }
+        uint32_t m_dots=uint32_t(t*ih);
+        dispatch("index_dots_xmx",128,{divup(uint32_t(g),32u),divup(m_dots,32u),uint32_t(batch)},
+                 iq.data,ik.data,dots,m_dots,uint32_t(w),uint32_t(g));
         dispatch("index_choose_general",256,{uint32_t(rows)},
                  dots,mask,uint32_t(t),uint32_t(ih),uint32_t(f),uint32_t(budget/f));
         dispatch("index_logprob_general",64,{uint32_t(rows)},
@@ -418,16 +443,30 @@ std::pair<const uint8_t*,const float*> Tape::index_mask(Tensor& q,Tensor& k,Tens
                 float coeff=(auxiliary_weight*(1.f/float(auxiliary.size())))*(1.f/float(valid));
                 dispatch("index_grad_general",64,{uint32_t(rows)},
                          target,logp,dots,uint32_t(t),uint32_t(ih),uint32_t(f),scale,coeff);
+                size_t total_dots=size_t(groups)*ih;
+                bool use_xmx_bwd=(total_dots>=4096 && int64_t(batch)*t*ih*g<=INT32_MAX);
+                BF16* d_dots_bf=nullptr;
+                if(use_xmx_bwd && (ik.requires_grad || iq.requires_grad)) {
+                    d_dots_bf=graph.temporary<BF16>(73,total_dots);
+                    dispatch("f32_to_bf_n",256,{divup(uint32_t(total_dots),256u)},
+                             dots,d_dots_bf,uint32_t(total_dots));
+                }
                 if(ik.requires_grad) {
                     auto dst=destination(ik);
-                    dispatch("index_bwd_ik_general",256,{divup(uint32_t(ik.size()),256u)},
-                             iq.data,dots,dst,uint32_t(batch),uint32_t(t),uint32_t(g),uint32_t(ih),uint32_t(w));
+                    if(use_xmx_bwd)
+                        ops.mm(Op::TN,g,t*ih,w,d_dots_bf,iq.data,dst,batch);
+                    else
+                        dispatch("index_bwd_ik_general",256,{divup(uint32_t(ik.size()),256u)},
+                                 iq.data,dots,dst,uint32_t(batch),uint32_t(t),uint32_t(g),uint32_t(ih),uint32_t(w));
                     receive(ik,dst);
                 }
                 if(iq.requires_grad) {
                     auto dst=destination(iq);
-                    dispatch("index_bwd_iq_general",256,{divup(uint32_t(iq.size()),256u)},
-                             dots,ik.data,dst,uint32_t(iq.size()),uint32_t(t),uint32_t(g),uint32_t(ih),uint32_t(w));
+                    if(use_xmx_bwd)
+                        ops.mm(Op::NN,t*ih,g,w,d_dots_bf,ik.data,dst,batch);
+                    else
+                        dispatch("index_bwd_iq_general",256,{divup(uint32_t(iq.size()),256u)},
+                                 dots,ik.data,dst,uint32_t(iq.size()),uint32_t(t),uint32_t(g),uint32_t(ih),uint32_t(w));
                     receive(iq,dst);
                 }
             });

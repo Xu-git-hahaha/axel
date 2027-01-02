@@ -92,8 +92,8 @@ def summary(results):
     out += ["", "![1,024-step sustained training loss on B70](long1024.svg)", ""]
     for task, (title, opts, _, unit, repeats) in TASKS.items():
         out += [f"## {title} (32-step reference window)", "",
-                f"Throughput in {unit}/s. The ratio divides Axel 1.1 on B70 by the RTX 4090 reference.", "",
-                "| Optimizer | B70 · Axel 1.1 | RTX 4090 | Ratio | Individual B70 runs |",
+                f"Throughput in {unit}/s. The ratio divides Axel 1.2 on B70 by the RTX 4090 reference.", "",
+                "| Optimizer | B70 · Axel 1.2 | RTX 4090 | Ratio | Individual B70 runs |",
                 "|:--|--:|--:|--:|--:|"]
         for opt in opts:
             r = results[task][opt]
@@ -110,7 +110,7 @@ def summary(results):
         if repeats > 1:
             out += ["All repeated B70 trials and the 1,024-step trace prefix match on every logged loss, gradient norm and learning rate.", ""]
         if task == "resnet50":
-            out += ["| Optimizer | B70 PyTorch XPU | B70 · Axel 1.1 |",
+            out += ["| Optimizer | B70 PyTorch XPU | B70 · Axel 1.2 |",
                     "|:--|--:|--:|"]
             for opt in opts:
                 r = results[task][opt]
@@ -213,7 +213,7 @@ def plot_long(results):
                    f'stroke-width="{width}"/>')
 
     text(36, 48, "Intel Arc Pro B70 · 1,024-step sustained training", 26, ink, 700)
-    text(36, 78, "All 1,024 steps   /   Axel 1.1   /   no smoothing", 17)
+    text(36, 78, "All 1,024 steps   /   Axel 1.2   /   no smoothing", 17)
     line(36, 99, 1164, 99)
 
     panels = [

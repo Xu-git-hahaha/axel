@@ -50,19 +50,26 @@ bool Ops::split(Op op,int m,int k,int n,const BF16* a,const BF16* b,BF16* c,
                 int side,const BF16* v,BF16* z,int batches) {
     int parts=reduction_planes(op,m,k,n,batches);
     const int cores=int(graph.device().xe_cores());
+    const bool tn=op==Op::TN;
     if(parts==1 && batches==1 && k>=2560) {
         if(!side && ((op==Op::NT && n<=16 && m%8==0) || (op==Op::TN && m<=16 && n%16==0))) {
             int groups=op==Op::NT?m/8:n/8;
             if(groups<cores*2) {
-                for(int p:{8,4,2}) {
+                for(int p:{16,8,4,2}) {
                     if(k%(p*16)==0 && k/p>=256 && groups*(p/2)<=cores*2) {parts=p;break;}
                 }
             }
         } else if(!side && m%64==0 && n%64==0 && m<65536) {
             int base_wgs=(m/64)*(n/64);
-            if(base_wgs>0 && base_wgs<cores) {
-                for(int p:{8,4,2}) {
-                    if(k%(p*32)==0 && k/p>=512 && int64_t(p)*m*n<(1LL<<31) && base_wgs*(p/2)<=cores) {
+            int underfill_limit=tn && k>=16384?cores*2:cores;
+            int max_total_wgs=tn && k>=65536?cores*12:(tn && k>=16384?cores*8:cores*2);
+            if(base_wgs>0 && base_wgs<underfill_limit) {
+                for(int p:{32,16,8,4,2}) {
+                    if(!tn && (p>8 || k/(p*32)>=65536))continue;
+                    if(tn && (k/p>=65536 || int64_t(m)*p>(1<<20)))continue;
+                    int min_k_plane=(p>=16)?2048:512;
+                    if(k%(p*32)==0 && k/p>=min_k_plane && int64_t(p)*m*n<(1LL<<31) &&
+                       base_wgs*p<=max_total_wgs) {
                         parts=p;break;
                     }
                 }
@@ -84,6 +91,7 @@ bool Ops::split(Op op,int m,int k,int n,const BF16* a,const BF16* b,BF16* c,
         return true;
     }
     if(parts==1 || m%64 || n%64 || k%(parts*32) || k/parts<320 ||
+       (tn?(parts>32 || k/parts>=65536):(parts>15 || k/(parts*32)>=65536)) ||
        (uintptr_t(a)|uintptr_t(b)|uintptr_t(c))%64)return false;
     bool nt=op==Op::NT;
     if(side && (batches!=1 || !nt || !v || !z || (side!=4 && side!=8 && side!=16) ||
@@ -103,7 +111,6 @@ bool Ops::split(Op op,int m,int k,int n,const BF16* a,const BF16* b,BF16* c,
         finish(tmp,c);
         return true;
     }
-    bool tn=op==Op::TN;
     int r=nt||tn?32:16,s=nt && n%192==0?48:32;
     int wn=nt && n%(4*s)==0?4:2;
     int wm=m%(r*4)==0?4:2;
@@ -157,8 +164,9 @@ std::pair<Tensor&,Tensor&> Tape::project_pair(Tensor& x,Tensor& main,Tensor& sid
         }
         if(active_b && !(folded && *folded))gradient(x,Op::NN,side.rows,b.grad,side.data);
         if(active_a) {
-            auto at=norm_inputs.find(x.grad);
-            if(at!=norm_inputs.end() && written.count(x.grad)) {
+            BF16* xg=x.requires_grad?ensure_grad(x):nullptr;
+            auto at=xg?norm_inputs.find(xg):norm_inputs.end();
+            if(at!=norm_inputs.end() && written.count(xg)) {
                 at->second.dy=a.grad;
                 at->second.weight=main.data;
                 at->second.width=m;
@@ -177,9 +185,10 @@ std::pair<Tensor&,Tensor*> Tape::normalized_gate(Tensor& x,Parameter& scale,Tens
     auto& y=rms(x,scale,g);
     // The hidden RMS result has no other users. Its last projection
     // adjoint can be evaluated directly in the norm's reverse pass.
-    if(side && (streams==2 || streams==4) && (x.rows==512 || x.rows==1024) &&
+    if(!options.eval_only && x.requires_grad && y.requires_grad &&
+       side && (streams==2 || streams==4) && (x.rows==512 || x.rows==1024) &&
        g%128==0 && g>=768 && g<=1536 && k%32==0 && k>=160 && k<=256)
-        norm_inputs[y.grad].skip=x.grad;
+        norm_inputs[ensure_grad(y)].skip=ensure_grad(x);
     return gated(y,down,up,streams,side);
 }
 
@@ -260,11 +269,14 @@ std::pair<Tensor&,Tensor*> Tape::gated(Tensor& x,Tensor& down,Tensor& up,int str
     return {y,b};
 }
 BF16* Tape::destination(Tensor& x) {
-    if(x.requires_grad && written.insert(x.grad).second)return x.grad;
-    return saved_array<BF16>(x.size());
+    if(x.requires_grad && written.insert(ensure_grad(x)).second)return x.grad;
+    if(ckpt_mode_!=CheckpointMode::None)return saved_array<BF16>(x.size());
+    return acquire_grad_buf(x.numel()*sizeof(BF16));
 }
 void Tape::receive(Tensor& x,BF16* term){
     if(x.requires_grad)accumulate(x.grad,term,x.size());
+    if(ckpt_mode_==CheckpointMode::None && (!x.requires_grad || term!=x.grad))
+        release_grad_buf(term);
 }
 Tensor& Tape::silu(Tensor& x,float divisor) {
     check(x);
@@ -328,7 +340,7 @@ Tensor& Tape::inject(Tensor& residual,Tensor& values,Tensor& logits) {
     vjp.emplace_back([this,&residual,&values,&logits,&y,s,h,weights] {
         if(!written.count(y.grad))return;
         if(residual.requires_grad) {
-            if(written.insert(residual.grad).second){
+            if(written.insert(ensure_grad(residual)).second){
                 // Reverse topological order makes y.grad immutable from
                 // here to the end of the step. Keep one pending edge.
                 graph.materialize();

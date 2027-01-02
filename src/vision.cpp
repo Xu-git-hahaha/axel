@@ -41,26 +41,71 @@ Tensor& Tape::conv2d(Tensor& x,Tensor& filters,int h,int w,int k,int stride,int 
         throw std::invalid_argument("Incompatible convolution filter");
     if(k==1 && stride==1)return linear(x,filters);
     int pitch=(cols+31)/32*32;
-    auto& patches=output(shape.rows,pitch,x.requires_grad);
     bool vec=c%8==0;
     auto pow2=[](int v){return (v&(v-1))==0;};
     bool direct=(k==1 || k==3) && c>=32 && pow2(c) && pow2(oh) && pow2(ow);
     bool narrow=!vec && pitch>=64 && pitch<=512;
     const char* layout=direct?"aligned_patches":vec?"patches8":narrow?"patch_rows":"patches";
-    bool spread=direct && k==3 && stride==1 && pad==1;
-    if(spread)graph.emit(device.kernel("vision","spread3",128),{divup(x.size(),1024)},
-                         x.data,patches.data,x.size(),h,w,c);
-    else graph.emit(device.kernel("vision",layout,128),
-               {narrow?divup(shape.rows,4):divup(patches.size(),vec?1024:128)},x.data,patches.data,
-               patches.size(),h,w,oh,ow,c,k,stride,pad,pitch);
+    bool spread_pow2=direct && k==3 && stride==1 && pad==1;
+    bool spread_gen=!spread_pow2 && k==3 && stride==1 && pad==1 && c>=32 && c%32==0 && pitch==cols;
+    size_t patch_elems=size_t(shape.rows)*size_t(pitch);
+    auto emit_extract=[=](const BF16* src,BF16* dst) {
+        if(spread_pow2)
+            graph.emit(device.kernel("vision","spread3",128),{divup(x.size(),1024)},
+                       src,dst,x.size(),h,w,c);
+        else if(spread_gen)
+            graph.emit(device.kernel("vision","spread3_general",128),{divup(uint32_t(x.size()),1024u)},
+                       src,dst,uint32_t(x.size()),uint32_t(h),uint32_t(w),uint32_t(c));
+        else
+            graph.emit(device.kernel("vision",layout,128),
+                       {narrow?divup(shape.rows,4):divup(uint32_t(patch_elems),vec?1024u:128u)},
+                       src,dst,uint32_t(patch_elems),h,w,oh,ow,c,k,stride,pad,pitch);
+    };
+    auto emit_collect=[=](const BF16* dy_p,BF16* dx_dst) {
+        if(spread_pow2)
+            graph.emit(device.kernel("vision","gather3",128),{divup(x.size(),1024)},
+                       dy_p,dx_dst,x.size(),h,w,c);
+        else if(spread_gen)
+            graph.emit(device.kernel("vision","gather3_general",128),{divup(uint32_t(x.size()),1024u)},
+                       dy_p,dx_dst,uint32_t(x.size()),uint32_t(h),uint32_t(w),uint32_t(c));
+        else
+            graph.emit(device.kernel("vision",vec?"collect_patches8":"collect_patches",128),
+                       {divup(x.size(),vec?1024:128)},
+                       dy_p,dx_dst,x.size(),h,w,oh,ow,c,k,stride,pad,pitch);
+    };
+    // High-resolution zero-persistent-im2col streaming path (> 64 MB patch matrix):
+    // reuse shared graph temporary workspace across all layers instead of pinning O(k^2 * N * H * W * C) VRAM.
+    if(pitch==cols && ckpt_mode_==CheckpointMode::None && patch_elems*sizeof(BF16)>(64ULL<<20)) {
+        bool need_grad=!options.eval_only && (x.requires_grad||filters.requires_grad);
+        auto& y=output(shape.rows,filters.rows,need_grad);
+        auto patch_tmp=graph.temporary<BF16>(75,patch_elems);
+        emit_extract(x.data,patch_tmp);
+        ops.mm(Op::NT,shape.rows,pitch,filters.rows,patch_tmp,filters.data,y.data);
+        if(need_grad) {
+            vjp.emplace_back([=,&x,&filters,&y] {
+                if(!written.count(y.grad))return;
+                if(filters.requires_grad) {
+                    auto remat=graph.temporary<BF16>(75,patch_elems);
+                    emit_extract(x.data,remat);
+                    gradient(filters,Op::TN,shape.rows,y.grad,remat);
+                }
+                if(x.requires_grad) {
+                    auto dpatches=graph.temporary<BF16>(76,patch_elems);
+                    ops.mm(Op::NN,shape.rows,filters.rows,pitch,y.grad,filters.data,dpatches);
+                    auto dx=destination(x);
+                    emit_collect(dpatches,dx);
+                    receive(x,dx);
+                }
+            });
+        }
+        return y;
+    }
+    auto& patches=output(shape.rows,pitch,x.requires_grad);
+    emit_extract(x.data,patches.data);
     vjp.emplace_back([=,&x,&patches] {
         if(!x.requires_grad || !written.count(patches.grad))return;
         auto dx=destination(x);
-        if(spread)graph.emit(device.kernel("vision","gather3",128),{divup(x.size(),1024)},
-                             patches.grad,dx,x.size(),h,w,c);
-        else graph.emit(device.kernel("vision",vec?"collect_patches8":"collect_patches",128),
-                   {divup(x.size(),vec?1024:128)},
-                   patches.grad,dx,x.size(),h,w,oh,ow,c,k,stride,pad,pitch);
+        emit_collect(patches.grad,dx);
         receive(x,dx);
     });
     if(pitch==cols)return linear(patches,filters);
@@ -135,7 +180,8 @@ Tensor& Tape::conv2d(Tensor& x,Tensor& filters,int h,int w,int kh,int kw,
     int kg=filters.cols;
     if(int64_t(groups)*rows*kg>INT_MAX)throw std::invalid_argument("Grouped patch matrix too large");
     int patch_total=groups*rows*kg;
-    auto patches=saved_array<BF16>(patch_total);
+    bool stream_patches=(ckpt_mode_==CheckpointMode::None && size_t(patch_total)*sizeof(BF16)>(64ULL<<20));
+    BF16* patches=stream_patches?graph.temporary<BF16>(75,patch_total):saved_array<BF16>(patch_total);
     graph.emit(device.kernel("vision","patches_grouped",256),{divup(uint32_t(patch_total),256u)},
                x.data,patches,uint32_t(patch_total),uint32_t(rows),uint32_t(h),uint32_t(w),
                uint32_t(oh),uint32_t(ow),uint32_t(c_in),uint32_t(groups),
@@ -160,8 +206,16 @@ Tensor& Tape::conv2d(Tensor& x,Tensor& filters,int h,int w,int kh,int kw,
                 dy_grouped=tmp_dy;
             }
             if(filters.requires_grad) {
+                BF16* bwd_patches=patches;
+                if(stream_patches) {
+                    bwd_patches=graph.temporary<BF16>(75,patch_total);
+                    graph.emit(device.kernel("vision","patches_grouped",256),{divup(uint32_t(patch_total),256u)},
+                               x.data,bwd_patches,uint32_t(patch_total),uint32_t(rows),uint32_t(h),uint32_t(w),
+                               uint32_t(oh),uint32_t(ow),uint32_t(c_in),uint32_t(groups),
+                               uint32_t(kh),uint32_t(kw),uint32_t(sh),uint32_t(sw),ph,pw,uint32_t(dh),uint32_t(dw));
+                }
                 auto dw=destination(filters);
-                ops.mm(Op::TN,cout_g,rows,kg,dy_grouped,patches,dw,groups);
+                ops.mm(Op::TN,cout_g,rows,kg,dy_grouped,bwd_patches,dw,groups);
                 receive(filters,dw);
                 if(filters.size()<(1<<25))optimizer.stage_norm(graph,filters.grad,filters.size());
             }
@@ -335,7 +389,7 @@ Tensor& Tape::bias(Tensor& x,Parameter& b) {
         uint32_t add=!written.insert(b.grad).second;
         graph.emit(device.kernel("vision","bias_grad",128),{divup(x.cols,128)},y.grad,b.grad,x.rows,x.cols,add);
         if(x.requires_grad){
-            if(written.insert(x.grad).second)graph.move(x.grad,y.grad,size_t(x.size())*2);
+            if(written.insert(ensure_grad(x)).second)graph.move(x.grad,y.grad,size_t(x.size())*2);
             else accumulate(x.grad,y.grad,x.size());
         }
     });
@@ -416,22 +470,26 @@ Tensor& Tape::batch_norm(Tensor& x,Parameter& gamma,Parameter& beta,float eps,
         if(stripes)graph.emit(device.kernel("vision","bn_diff",512),plane,x.data,y.grad,parts,
                               mean,inv,c,y.data,term,relu,uint32_t(save),rows);
         else graph.emit(reduce,plane,x.data,y.grad,parts,mean,inv,rows,c,1u,y.data,term,relu,uint32_t(save));
-        if(save)receive(*skip,term);
         uint32_t ag=!written.insert(gamma.grad).second,ab=!written.insert(beta.grad).second;
         if(short_plane && x.requires_grad) {
             auto dx=destination(x);
             graph.emit(device.kernel("vision","bn_emit_grad",128),quarter,parts,gamma.grad,beta.grad,
                        rows,c,chunks,ag,ab,x.data,term,gamma.master,mean,inv,dx,y.data,save?0u:relu);
             receive(x,dx);
+            if(save)receive(*skip,term);
             return;
         }
         graph.emit(device.kernel("vision","bn_sums",128),channels,parts,sums,
                    gamma.grad,beta.grad,rows,c,chunks,ag,ab);
-        if(!x.requires_grad)return;
+        if(!x.requires_grad) {
+            if(save)receive(*skip,term);
+            return;
+        }
         auto dx=destination(x);
         graph.emit(device.kernel("vision",packed?"bn_dx_rows":"bn_dx",256),elements,x.data,term,gamma.master,
                    mean,inv,sums,dx,n,c,y.data,save?0u:relu);
         receive(x,dx);
+        if(save)receive(*skip,term);
     });
     return y;
 }

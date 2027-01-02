@@ -506,17 +506,56 @@ TEACHER(1024)
 TEACHER(2048)
 
 // ============================================================================
-// BF16 XMX FlashAttention-2 (O(T) memory, online softmax, causal / full / mask /
-// varlen packed doc_ids, arbitrary T >= 1, GQA/MHA, zero T x T score allocation).
-// Uses 128-thread (8-subgroup, 64x32 tile, 2x DPAS/barrier, 128-bit burst load)
-// high-occupancy schedule for D <= 128 and 64-thread (32x16) for D <= 256.
+// BF16 XMX FlashAttention-2 with 32x32 3-State Block-Sparse & Varlen Tile Map:
+//   tile_state == 0: entire 32x32 tile masked / future / cross-doc -> skip before global loads!
+//   tile_state == 1: partial boundary tile -> evaluate causal / doc_ids / mask per element.
+//   tile_state == 2: dense interior tile -> pure XMX DPAS with zero inner-loop mask/doc reads!
 // ============================================================================
+SIMD __attribute__((reqd_work_group_size(256,1,1)))
+kernel void build_flash_tile_mask(
+    global const uchar *mask, global const int *doc_ids, global uchar *tile_map,
+    uint t, uint n32, uint causal, uint has_mask, uint has_docs) {
+    local uint any_valid;
+    local uint all_valid;
+    uint k_tile = get_group_id(0), q_tile = get_group_id(1), batch = get_group_id(2);
+    uint lid = get_local_id(0);
+    if (lid == 0) { any_valid = 0u; all_valid = 1u; }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    uint q0 = q_tile * 32, k0 = k_tile * 32;
+    if (causal && k0 > q0 + 31) {
+        if (lid == 0) tile_map[((size_t)batch * n32 + q_tile) * n32 + k_tile] = 0;
+        return;
+    }
+    uint loc_any = 0u, loc_all = 1u;
+    for (uint idx = lid; idx < 1024; idx += 256) {
+        uint qr = q0 + (idx >> 5), kr = k0 + (idx & 31);
+        if (qr >= t || kr >= t) {
+            loc_all = 0u;
+            continue;
+        }
+        bool v = (!causal || kr <= qr);
+        if (v && has_docs) v = (doc_ids[(size_t)batch * t + qr] == doc_ids[(size_t)batch * t + kr]);
+        if (v && has_mask) v = (mask[((size_t)batch * t + qr) * t + kr] != 0);
+        if (v) loc_any = 1u;
+        else loc_all = 0u;
+    }
+    if (work_group_any(loc_any != 0u) && lid == 0) any_valid = 1u;
+    if (!work_group_all(loc_all != 0u) && lid == 0) all_valid = 0u;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid == 0) {
+        uchar st = (any_valid == 0u) ? (uchar)0 : ((all_valid != 0u) ? (uchar)2 : (uchar)1);
+        tile_map[((size_t)batch * n32 + q_tile) * n32 + k_tile] = st;
+    }
+}
+
 #define DEFINE_FLASH_FWD(SUFFIX, MAX_DC, MAX_D, WG_THREADS, Q_TILE, KV_TILE, KV_STEPS) \
 SIMD __attribute__((reqd_work_group_size(WG_THREADS,1,1))) \
 kernel void flash_attn_fwd##SUFFIX( \
     global const bf *q, global const bf *k, global const bf *v, \
-    global const uchar *mask, global const int *doc_ids, global bf *out, global float *lse, \
-    uint t, uint d, uint h, uint kv, float scale, uint causal, uint has_mask, uint has_docs) { \
+    global const uchar *mask, global const int *doc_ids, global const uchar *tile_map, \
+    global bf *out, global float *lse, \
+    uint t, uint d, uint h, uint kv, uint n32, float scale, uint causal, uint has_mask, uint has_docs) { \
     const uint STRIDE = (MAX_D) + 8; \
     local ushort slm_q[(Q_TILE) * ((MAX_D) + 8)]; \
     local ushort slm_kv[(KV_TILE) * ((MAX_D) + 8)]; \
@@ -525,12 +564,18 @@ kernel void flash_attn_fwd##SUFFIX( \
     uint batch = bh_id / h, head = bh_id % h, rep = h / kv, kv_head = head / rep; \
     uint sg = get_sub_group_id(), lane = get_sub_group_local_id(), lid = get_local_id(0); \
     uint q_base = q_blk + sg * 8; \
-    if (d == (MAX_D)) { \
-        const uint VEC_PER_ROW = (MAX_D) / 8; \
-        for (uint v_idx = lid; v_idx < (Q_TILE) * VEC_PER_ROW; v_idx += (WG_THREADS)) { \
-            uint r_loc = v_idx / VEC_PER_ROW, c8 = (v_idx % VEC_PER_ROW) * 8, qr = q_blk + r_loc; \
-            ushort8 val = (qr < t) ? vload8(0, q + (((size_t)batch * t + qr) * h + head) * (MAX_D) + c8) : (ushort8)0; \
+    bool vec8 = ((d & 7u) == 0u); \
+    if (vec8) { \
+        uint vec_per_row = d >> 3; \
+        for (uint v_idx = lid; v_idx < (Q_TILE) * vec_per_row; v_idx += (WG_THREADS)) { \
+            uint r_loc = v_idx / vec_per_row, c8 = (v_idx % vec_per_row) * 8, qr = q_blk + r_loc; \
+            ushort8 val = (qr < t) ? vload8(0, q + (((size_t)batch * t + qr) * h + head) * d + c8) : (ushort8)0; \
             vstore8(val, 0, slm_q + r_loc * STRIDE + c8); \
+        } \
+        if (d < (MAX_D)) { \
+            uint pad_cols = (MAX_D) - d; \
+            for (uint idx = lid; idx < (Q_TILE) * pad_cols; idx += (WG_THREADS)) \
+                slm_q[(idx / pad_cols) * STRIDE + d + (idx % pad_cols)] = 0; \
         } \
     } else { \
         for (uint idx = lid; idx < (Q_TILE) * (MAX_D); idx += (WG_THREADS)) { \
@@ -552,13 +597,24 @@ kernel void flash_attn_fwd##SUFFIX( \
     for (uint dc = 0; dc < (MAX_DC); ++dc) acc[dc] = 0.f; \
     barrier(CLK_LOCAL_MEM_FENCE); \
     uint max_k = causal ? min(t, q_blk + (Q_TILE)) : t; \
+    uint q32_0 = q_blk >> 5; \
     for (uint kb = 0; kb < max_k; kb += (KV_TILE)) { \
-        if (d == (MAX_D)) { \
-            const uint VEC_PER_ROW = (MAX_D) / 8; \
-            for (uint v_idx = lid; v_idx < (KV_TILE) * VEC_PER_ROW; v_idx += (WG_THREADS)) { \
-                uint r_loc = v_idx / VEC_PER_ROW, c8 = (v_idx % VEC_PER_ROW) * 8, kr = kb + r_loc; \
-                ushort8 val = (kr < t) ? vload8(0, k + (((size_t)batch * t + kr) * kv + kv_head) * (MAX_D) + c8) : (ushort8)0; \
+        uint k32 = kb >> 5; \
+        uchar tm0 = tile_map[((size_t)batch * n32 + q32_0) * n32 + k32]; \
+        uchar tm1 = ((Q_TILE) == 64 && q32_0 + 1 < n32) ? tile_map[((size_t)batch * n32 + q32_0 + 1) * n32 + k32] : tm0; \
+        if ((tm0 | tm1) == 0) continue; \
+        bool dense_tile = (tm0 == 2 && (((Q_TILE) < 64) || (q32_0 + 1 < n32 && tm1 == 2))); \
+        if (vec8) { \
+            uint vec_per_row = d >> 3; \
+            for (uint v_idx = lid; v_idx < (KV_TILE) * vec_per_row; v_idx += (WG_THREADS)) { \
+                uint r_loc = v_idx / vec_per_row, c8 = (v_idx % vec_per_row) * 8, kr = kb + r_loc; \
+                ushort8 val = (kr < t) ? vload8(0, k + (((size_t)batch * t + kr) * kv + kv_head) * d + c8) : (ushort8)0; \
                 vstore8(val, 0, slm_kv + r_loc * STRIDE + c8); \
+            } \
+            if (d < (MAX_D)) { \
+                uint pad_cols = (MAX_D) - d; \
+                for (uint idx = lid; idx < (KV_TILE) * pad_cols; idx += (WG_THREADS)) \
+                    slm_kv[(idx / pad_cols) * STRIDE + d + (idx % pad_cols)] = 0; \
             } \
         } else { \
             for (uint idx = lid; idx < (KV_TILE) * (MAX_D); idx += (WG_THREADS)) { \
@@ -584,32 +640,52 @@ kernel void flash_attn_fwd##SUFFIX( \
                 for (uint p = 0; p < 16; ++p) kb_vec[p] = slm_kv[(k_sub + lane) * STRIDE + kd + p]; \
                 s = intel_sub_group_bf16_bf16_matrix_mad_k16(qa, as_int8(kb_vec), s); \
             } \
-            uint k_col = kb + k_sub + lane; \
-            int doc_k = (has_docs && k_col < t) ? doc_ids[(size_t)batch * t + k_col] : 0; \
-            _Pragma("unroll") \
-            for (uint r = 0; r < 8; ++r) { \
-                uint q_row = q_base + r; \
-                bool valid = (q_row < t) && (k_col < t) && (!causal || k_col <= q_row); \
-                if (valid && has_docs) valid = (doc_q[r] == doc_k); \
-                if (valid && has_mask) valid = mask[((size_t)batch * t + q_row) * t + k_col] != 0; \
-                float sval = valid ? s[r] * scale : -INFINITY; \
-                float rmax = sub_group_reduce_max(sval); \
-                float m_new = fmax(m_i[r], rmax); \
-                float alpha = (m_i[r] == -INFINITY || m_new == -INFINITY) ? 0.f : exp(m_i[r] - m_new); \
-                float pval = (m_new == -INFINITY || sval == -INFINITY) ? 0.f : exp(sval - m_new); \
-                l_i[r] = l_i[r] * alpha + sub_group_reduce_add(pval); \
-                m_i[r] = m_new; \
-                alpha_step[step][r] = alpha; \
-                pa_step[step][r] = as_short(pack(pval)); \
+            if (dense_tile) { \
+                _Pragma("unroll") \
+                for (uint r = 0; r < 8; ++r) { \
+                    float sval = s[r] * scale; \
+                    float rmax = sub_group_reduce_max(sval); \
+                    float m_new = fmax(m_i[r], rmax); \
+                    float alpha = (m_i[r] == -INFINITY) ? 0.f : exp(m_i[r] - m_new); \
+                    float pval = exp(sval - m_new); \
+                    l_i[r] = l_i[r] * alpha + sub_group_reduce_add(pval); \
+                    m_i[r] = m_new; \
+                    alpha_step[step][r] = alpha; \
+                    pa_step[step][r] = as_short(pack(pval)); \
+                } \
+            } else { \
+                uint k_col = kb + k_sub + lane; \
+                int doc_k = (has_docs && k_col < t) ? doc_ids[(size_t)batch * t + k_col] : 0; \
+                _Pragma("unroll") \
+                for (uint r = 0; r < 8; ++r) { \
+                    uint q_row = q_base + r; \
+                    bool valid = (q_row < t) && (k_col < t) && (!causal || k_col <= q_row); \
+                    if (valid && has_docs) valid = (doc_q[r] == doc_k); \
+                    if (valid && has_mask) valid = mask[((size_t)batch * t + q_row) * t + k_col] != 0; \
+                    float sval = valid ? s[r] * scale : -INFINITY; \
+                    float rmax = sub_group_reduce_max(sval); \
+                    float m_new = fmax(m_i[r], rmax); \
+                    float alpha = (m_i[r] == -INFINITY || m_new == -INFINITY) ? 0.f : exp(m_i[r] - m_new); \
+                    float pval = (m_new == -INFINITY || sval == -INFINITY) ? 0.f : exp(sval - m_new); \
+                    l_i[r] = l_i[r] * alpha + sub_group_reduce_add(pval); \
+                    m_i[r] = m_new; \
+                    alpha_step[step][r] = alpha; \
+                    pa_step[step][r] = as_short(pack(pval)); \
+                } \
             } \
         } \
         barrier(CLK_LOCAL_MEM_FENCE); \
-        if (d == (MAX_D)) { \
-            const uint VEC_PER_ROW = (MAX_D) / 8; \
-            for (uint v_idx = lid; v_idx < (KV_TILE) * VEC_PER_ROW; v_idx += (WG_THREADS)) { \
-                uint r_loc = v_idx / VEC_PER_ROW, c8 = (v_idx % VEC_PER_ROW) * 8, vr = kb + r_loc; \
-                ushort8 val = (vr < t) ? vload8(0, v + (((size_t)batch * t + vr) * kv + kv_head) * (MAX_D) + c8) : (ushort8)0; \
+        if (vec8) { \
+            uint vec_per_row = d >> 3; \
+            for (uint v_idx = lid; v_idx < (KV_TILE) * vec_per_row; v_idx += (WG_THREADS)) { \
+                uint r_loc = v_idx / vec_per_row, c8 = (v_idx % vec_per_row) * 8, vr = kb + r_loc; \
+                ushort8 val = (vr < t) ? vload8(0, v + (((size_t)batch * t + vr) * kv + kv_head) * d + c8) : (ushort8)0; \
                 vstore8(val, 0, slm_kv + r_loc * STRIDE + c8); \
+            } \
+            if (d < (MAX_D)) { \
+                uint pad_cols = (MAX_D) - d; \
+                for (uint idx = lid; idx < (KV_TILE) * pad_cols; idx += (WG_THREADS)) \
+                    slm_kv[(idx / pad_cols) * STRIDE + d + (idx % pad_cols)] = 0; \
             } \
         } else { \
             for (uint idx = lid; idx < (KV_TILE) * (MAX_D); idx += (WG_THREADS)) { \
@@ -669,8 +745,9 @@ SIMD kernel void flash_bwd_prep(global const bf *out, global const bf *dout,
 SIMD __attribute__((reqd_work_group_size(WG_THREADS,1,1))) \
 kernel void flash_attn_bwd_dq##SUFFIX( \
     global const bf *q, global const bf *k, global const bf *v, global const bf *dout, \
-    global const uchar *mask, global const int *doc_ids, global const float *lse, global const float *dsum, \
-    global bf *dq, uint t, uint d, uint h, uint kv, float scale, uint causal, uint has_mask, uint has_docs) { \
+    global const uchar *mask, global const int *doc_ids, global const uchar *tile_map, \
+    global const float *lse, global const float *dsum, \
+    global bf *dq, uint t, uint d, uint h, uint kv, uint n32, float scale, uint causal, uint has_mask, uint has_docs) { \
     const uint STRIDE = (MAX_D) + 8; \
     local ushort slm_q[(Q_TILE) * ((MAX_D) + 8)]; \
     local ushort slm_do[(Q_TILE) * ((MAX_D) + 8)]; \
@@ -679,13 +756,21 @@ kernel void flash_attn_bwd_dq##SUFFIX( \
     uint batch = bh_id / h, head = bh_id % h, kv_head = head / (h / kv); \
     uint sg = get_sub_group_id(), lane = get_sub_group_local_id(), lid = get_local_id(0); \
     uint q_base = q_blk + sg * 8; \
-    if (d == (MAX_D)) { \
-        const uint VEC_PER_ROW = (MAX_D) / 8; \
-        for (uint v_idx = lid; v_idx < (Q_TILE) * VEC_PER_ROW; v_idx += (WG_THREADS)) { \
-            uint r_loc = v_idx / VEC_PER_ROW, c8 = (v_idx % VEC_PER_ROW) * 8, qr = q_blk + r_loc; \
-            size_t off = (((size_t)batch * t + qr) * h + head) * (MAX_D) + c8; \
+    bool vec8 = ((d & 7u) == 0u); \
+    if (vec8) { \
+        uint vec_per_row = d >> 3; \
+        for (uint v_idx = lid; v_idx < (Q_TILE) * vec_per_row; v_idx += (WG_THREADS)) { \
+            uint r_loc = v_idx / vec_per_row, c8 = (v_idx % vec_per_row) * 8, qr = q_blk + r_loc; \
+            size_t off = (((size_t)batch * t + qr) * h + head) * d + c8; \
             vstore8(qr < t ? vload8(0, q + off) : (ushort8)0, 0, slm_q + r_loc * STRIDE + c8); \
             vstore8(qr < t ? vload8(0, dout + off) : (ushort8)0, 0, slm_do + r_loc * STRIDE + c8); \
+        } \
+        if (d < (MAX_D)) { \
+            uint pad_cols = (MAX_D) - d; \
+            for (uint idx = lid; idx < (Q_TILE) * pad_cols; idx += (WG_THREADS)) { \
+                uint off_s = (idx / pad_cols) * STRIDE + d + (idx % pad_cols); \
+                slm_q[off_s] = 0; slm_do[off_s] = 0; \
+            } \
         } \
     } else { \
         for (uint idx = lid; idx < (Q_TILE) * (MAX_D); idx += (WG_THREADS)) { \
@@ -709,13 +794,24 @@ kernel void flash_attn_bwd_dq##SUFFIX( \
     for (uint dc = 0; dc < (MAX_DC); ++dc) dq_acc[dc] = 0.f; \
     barrier(CLK_LOCAL_MEM_FENCE); \
     uint max_k = causal ? min(t, q_blk + (Q_TILE)) : t; \
+    uint q32_0 = q_blk >> 5; \
     for (uint kb = 0; kb < max_k; kb += (KV_TILE)) { \
-        if (d == (MAX_D)) { \
-            const uint VEC_PER_ROW = (MAX_D) / 8; \
-            for (uint v_idx = lid; v_idx < (KV_TILE) * VEC_PER_ROW; v_idx += (WG_THREADS)) { \
-                uint r_loc = v_idx / VEC_PER_ROW, c8 = (v_idx % VEC_PER_ROW) * 8, kr = kb + r_loc; \
-                vstore8(kr < t ? vload8(0, v + (((size_t)batch * t + kr) * kv + kv_head) * (MAX_D) + c8) : (ushort8)0, \
+        uint k32 = kb >> 5; \
+        uchar tm0 = tile_map[((size_t)batch * n32 + q32_0) * n32 + k32]; \
+        uchar tm1 = ((Q_TILE) == 64 && q32_0 + 1 < n32) ? tile_map[((size_t)batch * n32 + q32_0 + 1) * n32 + k32] : tm0; \
+        if ((tm0 | tm1) == 0) continue; \
+        bool dense_tile = (tm0 == 2 && (((Q_TILE) < 64) || (q32_0 + 1 < n32 && tm1 == 2))); \
+        if (vec8) { \
+            uint vec_per_row = d >> 3; \
+            for (uint v_idx = lid; v_idx < (KV_TILE) * vec_per_row; v_idx += (WG_THREADS)) { \
+                uint r_loc = v_idx / vec_per_row, c8 = (v_idx % vec_per_row) * 8, kr = kb + r_loc; \
+                vstore8(kr < t ? vload8(0, v + (((size_t)batch * t + kr) * kv + kv_head) * d + c8) : (ushort8)0, \
                         0, slm_kv + r_loc * STRIDE + c8); \
+            } \
+            if (d < (MAX_D)) { \
+                uint pad_cols = (MAX_D) - d; \
+                for (uint idx = lid; idx < (KV_TILE) * pad_cols; idx += (WG_THREADS)) \
+                    slm_kv[(idx / pad_cols) * STRIDE + d + (idx % pad_cols)] = 0; \
             } \
         } else { \
             for (uint idx = lid; idx < (KV_TILE) * (MAX_D); idx += (WG_THREADS)) { \
@@ -743,12 +839,17 @@ kernel void flash_attn_bwd_dq##SUFFIX( \
             dp_step[step] = dp; \
         } \
         barrier(CLK_LOCAL_MEM_FENCE); \
-        if (d == (MAX_D)) { \
-            const uint VEC_PER_ROW = (MAX_D) / 8; \
-            for (uint v_idx = lid; v_idx < (KV_TILE) * VEC_PER_ROW; v_idx += (WG_THREADS)) { \
-                uint r_loc = v_idx / VEC_PER_ROW, c8 = (v_idx % VEC_PER_ROW) * 8, kr = kb + r_loc; \
-                vstore8(kr < t ? vload8(0, k + (((size_t)batch * t + kr) * kv + kv_head) * (MAX_D) + c8) : (ushort8)0, \
+        if (vec8) { \
+            uint vec_per_row = d >> 3; \
+            for (uint v_idx = lid; v_idx < (KV_TILE) * vec_per_row; v_idx += (WG_THREADS)) { \
+                uint r_loc = v_idx / vec_per_row, c8 = (v_idx % vec_per_row) * 8, kr = kb + r_loc; \
+                vstore8(kr < t ? vload8(0, k + (((size_t)batch * t + kr) * kv + kv_head) * d + c8) : (ushort8)0, \
                         0, slm_kv + r_loc * STRIDE + c8); \
+            } \
+            if (d < (MAX_D)) { \
+                uint pad_cols = (MAX_D) - d; \
+                for (uint idx = lid; idx < (KV_TILE) * pad_cols; idx += (WG_THREADS)) \
+                    slm_kv[(idx / pad_cols) * STRIDE + d + (idx % pad_cols)] = 0; \
             } \
         } else { \
             for (uint idx = lid; idx < (KV_TILE) * (MAX_D); idx += (WG_THREADS)) { \
@@ -773,16 +874,24 @@ kernel void flash_attn_bwd_dq##SUFFIX( \
                 s = intel_sub_group_bf16_bf16_matrix_mad_k16(qa, as_int8(kb_vec), s); \
             } \
             short8 ds_a; \
-            uint k_col = kb + k_sub + lane; \
-            int doc_k = (has_docs && k_col < t) ? doc_ids[(size_t)batch * t + k_col] : 0; \
-            _Pragma("unroll") \
-            for (uint r = 0; r < 8; ++r) { \
-                uint q_row = q_base + r; \
-                bool valid = (q_row < t) && (k_col < t) && (!causal || k_col <= q_row); \
-                if (valid && has_docs) valid = (doc_q[r] == doc_k); \
-                if (valid && has_mask) valid = mask[((size_t)batch * t + q_row) * t + k_col] != 0; \
-                float pval = (valid && lse_r[r] > -1.e30f) ? exp(s[r] * scale - lse_r[r]) : 0.f; \
-                ds_a[r] = as_short(pack(pval * (dp_step[step][r] - dsum_r[r]) * scale)); \
+            if (dense_tile) { \
+                _Pragma("unroll") \
+                for (uint r = 0; r < 8; ++r) { \
+                    float pval = (lse_r[r] > -1.e30f) ? exp(s[r] * scale - lse_r[r]) : 0.f; \
+                    ds_a[r] = as_short(pack(pval * (dp_step[step][r] - dsum_r[r]) * scale)); \
+                } \
+            } else { \
+                uint k_col = kb + k_sub + lane; \
+                int doc_k = (has_docs && k_col < t) ? doc_ids[(size_t)batch * t + k_col] : 0; \
+                _Pragma("unroll") \
+                for (uint r = 0; r < 8; ++r) { \
+                    uint q_row = q_base + r; \
+                    bool valid = (q_row < t) && (k_col < t) && (!causal || k_col <= q_row); \
+                    if (valid && has_docs) valid = (doc_q[r] == doc_k); \
+                    if (valid && has_mask) valid = mask[((size_t)batch * t + q_row) * t + k_col] != 0; \
+                    float pval = (valid && lse_r[r] > -1.e30f) ? exp(s[r] * scale - lse_r[r]) : 0.f; \
+                    ds_a[r] = as_short(pack(pval * (dp_step[step][r] - dsum_r[r]) * scale)); \
+                } \
             } \
             _Pragma("unroll") \
             for (uint dc = 0; dc < (MAX_DC); ++dc) { \
@@ -815,8 +924,9 @@ DEFINE_FLASH_BWD_DQ(256, 16, 256, 64, 32, 16, 1)
 SIMD __attribute__((reqd_work_group_size(WG_THREADS,1,1))) \
 kernel void flash_attn_bwd_dkv##SUFFIX( \
     global const bf *q, global const bf *k, global const bf *v, global const bf *dout, \
-    global const uchar *mask, global const int *doc_ids, global const float *lse, global const float *dsum, \
-    global void *dk_out, global void *dv_out, uint t, uint d, uint h, uint kv, \
+    global const uchar *mask, global const int *doc_ids, global const uchar *tile_map, \
+    global const float *lse, global const float *dsum, \
+    global void *dk_out, global void *dv_out, uint t, uint d, uint h, uint kv, uint n32, \
     float scale, uint causal, uint has_mask, uint has_docs, uint write_dk, uint write_dv, \
     uint parallel_gqa, uint total_kv_elems) { \
     const uint STRIDE = (MAX_D) + 8; \
@@ -832,13 +942,21 @@ kernel void flash_attn_bwd_dkv##SUFFIX( \
     uint rh_end = parallel_gqa ? (rh_begin + 1) : rep; \
     uint sg = get_sub_group_id(), lane = get_sub_group_local_id(), lid = get_local_id(0); \
     uint k_base = k_blk + sg * 8; \
-    if (d == (MAX_D)) { \
-        const uint VEC_PER_ROW = (MAX_D) / 8; \
-        for (uint v_idx = lid; v_idx < (KV_TILE) * VEC_PER_ROW; v_idx += (WG_THREADS)) { \
-            uint r_loc = v_idx / VEC_PER_ROW, c8 = (v_idx % VEC_PER_ROW) * 8, kr = k_blk + r_loc; \
-            size_t off = (((size_t)batch * t + kr) * kv + kv_head) * (MAX_D) + c8; \
+    bool vec8 = ((d & 7u) == 0u); \
+    if (vec8) { \
+        uint vec_per_row = d >> 3; \
+        for (uint v_idx = lid; v_idx < (KV_TILE) * vec_per_row; v_idx += (WG_THREADS)) { \
+            uint r_loc = v_idx / vec_per_row, c8 = (v_idx % vec_per_row) * 8, kr = k_blk + r_loc; \
+            size_t off = (((size_t)batch * t + kr) * kv + kv_head) * d + c8; \
             vstore8(kr < t ? vload8(0, k + off) : (ushort8)0, 0, slm_k + r_loc * STRIDE + c8); \
             vstore8(kr < t ? vload8(0, v + off) : (ushort8)0, 0, slm_v + r_loc * STRIDE + c8); \
+        } \
+        if (d < (MAX_D)) { \
+            uint pad_cols = (MAX_D) - d; \
+            for (uint idx = lid; idx < (KV_TILE) * pad_cols; idx += (WG_THREADS)) { \
+                uint off_s = (idx / pad_cols) * STRIDE + d + (idx % pad_cols); \
+                slm_k[off_s] = 0; slm_v[off_s] = 0; \
+            } \
         } \
     } else { \
         for (uint idx = lid; idx < (KV_TILE) * (MAX_D); idx += (WG_THREADS)) { \
@@ -859,16 +977,29 @@ kernel void flash_attn_bwd_dkv##SUFFIX( \
     for (uint dc = 0; dc < (MAX_DC); ++dc) { dk_acc[dc] = 0.f; dv_acc[dc] = 0.f; } \
     barrier(CLK_LOCAL_MEM_FENCE); \
     uint q_start = causal ? (k_blk & ~((Q_TILE) - 1u)) : 0; \
+    uint k32_0 = k_blk >> 5; \
     for (uint rh = rh_begin; rh < rh_end; ++rh) { \
         uint head = kv_head * rep + rh, bh_id = batch * h + head; \
         for (uint qb = q_start; qb < t; qb += (Q_TILE)) { \
-            if (d == (MAX_D)) { \
-                const uint VEC_PER_ROW = (MAX_D) / 8; \
-                for (uint v_idx = lid; v_idx < (Q_TILE) * VEC_PER_ROW; v_idx += (WG_THREADS)) { \
-                    uint r_loc = v_idx / VEC_PER_ROW, c8 = (v_idx % VEC_PER_ROW) * 8, qr = qb + r_loc; \
-                    size_t off = (((size_t)batch * t + qr) * h + head) * (MAX_D) + c8; \
+            uint q32 = qb >> 5; \
+            uchar tm0 = tile_map[((size_t)batch * n32 + q32) * n32 + k32_0]; \
+            uchar tm1 = ((KV_TILE) == 64 && k32_0 + 1 < n32) ? tile_map[((size_t)batch * n32 + q32) * n32 + k32_0 + 1] : tm0; \
+            if ((tm0 | tm1) == 0) continue; \
+            bool dense_tile = (tm0 == 2 && (((KV_TILE) < 64) || (k32_0 + 1 < n32 && tm1 == 2))); \
+            if (vec8) { \
+                uint vec_per_row = d >> 3; \
+                for (uint v_idx = lid; v_idx < (Q_TILE) * vec_per_row; v_idx += (WG_THREADS)) { \
+                    uint r_loc = v_idx / vec_per_row, c8 = (v_idx % vec_per_row) * 8, qr = qb + r_loc; \
+                    size_t off = (((size_t)batch * t + qr) * h + head) * d + c8; \
                     vstore8(qr < t ? vload8(0, dout + off) : (ushort8)0, 0, slm_qo + r_loc * STRIDE + c8); \
                     vstore8(qr < t ? vload8(0, q + off) : (ushort8)0, 0, slm_q2 + r_loc * STRIDE + c8); \
+                } \
+                if (d < (MAX_D)) { \
+                    uint pad_cols = (MAX_D) - d; \
+                    for (uint idx = lid; idx < (Q_TILE) * pad_cols; idx += (WG_THREADS)) { \
+                        uint off_s = (idx / pad_cols) * STRIDE + d + (idx % pad_cols); \
+                        slm_qo[off_s] = 0; slm_q2[off_s] = 0; \
+                    } \
                 } \
             } else { \
                 for (uint idx = lid; idx < (Q_TILE) * (MAX_D); idx += (WG_THREADS)) { \
@@ -885,7 +1016,6 @@ kernel void flash_attn_bwd_dkv##SUFFIX( \
                 uint q_col = qb + q_sub + lane; \
                 float lse_q = q_col < t ? lse[(size_t)bh_id * t + q_col] : -INFINITY; \
                 float dsum_q = q_col < t ? dsum[(size_t)bh_id * t + q_col] : 0.f; \
-                int doc_q = (has_docs && q_col < t) ? doc_ids[(size_t)batch * t + q_col] : 0; \
                 float8 dpt = 0.f, st = 0.f; \
                 _Pragma("unroll") \
                 for (uint dc = 0; dc < (MAX_DC); ++dc) { \
@@ -906,15 +1036,25 @@ kernel void flash_attn_bwd_dkv##SUFFIX( \
                     st = intel_sub_group_bf16_bf16_matrix_mad_k16(ka, as_int8(qb_vec), st); \
                 } \
                 short8 pt_a, dst_a; \
-                _Pragma("unroll") \
-                for (uint r = 0; r < 8; ++r) { \
-                    uint k_row = k_base + r; \
-                    bool valid = (k_row < t) && (q_col < t) && (!causal || k_row <= q_col); \
-                    if (valid && has_docs) valid = (doc_k[r] == doc_q); \
-                    if (valid && has_mask) valid = mask[((size_t)batch * t + q_col) * t + k_row] != 0; \
-                    float pval = (valid && lse_q > -1.e30f) ? exp(st[r] * scale - lse_q) : 0.f; \
-                    pt_a[r] = as_short(pack(pval)); \
-                    dst_a[r] = as_short(pack(pval * (dpt[r] - dsum_q) * scale)); \
+                if (dense_tile) { \
+                    _Pragma("unroll") \
+                    for (uint r = 0; r < 8; ++r) { \
+                        float pval = (lse_q > -1.e30f) ? exp(st[r] * scale - lse_q) : 0.f; \
+                        pt_a[r] = as_short(pack(pval)); \
+                        dst_a[r] = as_short(pack(pval * (dpt[r] - dsum_q) * scale)); \
+                    } \
+                } else { \
+                    int doc_q = (has_docs && q_col < t) ? doc_ids[(size_t)batch * t + q_col] : 0; \
+                    _Pragma("unroll") \
+                    for (uint r = 0; r < 8; ++r) { \
+                        uint k_row = k_base + r; \
+                        bool valid = (k_row < t) && (q_col < t) && (!causal || k_row <= q_col); \
+                        if (valid && has_docs) valid = (doc_k[r] == doc_q); \
+                        if (valid && has_mask) valid = mask[((size_t)batch * t + q_col) * t + k_row] != 0; \
+                        float pval = (valid && lse_q > -1.e30f) ? exp(st[r] * scale - lse_q) : 0.f; \
+                        pt_a[r] = as_short(pack(pval)); \
+                        dst_a[r] = as_short(pack(pval * (dpt[r] - dsum_q) * scale)); \
+                    } \
                 } \
                 if (write_dv) { \
                     _Pragma("unroll") \
@@ -1176,35 +1316,301 @@ SIMD kernel void index_dots_general(
     dots[idx] = s;
 }
 
+// XMX DPAS 128-thread online-softmax teacher pooling for arbitrary T, f >= 1, and D <= 128.
+#define DEFINE_INDEX_TEACHER_XMX(SUFFIX, MAX_DC, MAX_D) \
+SIMD __attribute__((reqd_work_group_size(128,1,1))) \
+kernel void index_teacher_xmx##SUFFIX( \
+    global const bf *q, global const bf *k, global float *target, \
+    uint t, uint h, uint kv, uint d, uint f, float normal, uint split_heads, uint total_groups) { \
+    const uint STRIDE = (MAX_D) + 8; \
+    local ushort slm_q[64 * ((MAX_D) + 8)]; \
+    local ushort slm_k[32 * ((MAX_D) + 8)]; \
+    local float slm_p[8 * 8 * 16]; \
+    uint q_blk = get_group_id(0) * 64, g1 = get_group_id(1); \
+    uint batch = split_heads ? (g1 / h) : g1; \
+    uint h_begin = split_heads ? (g1 % h) : 0u; \
+    uint h_end = split_heads ? (h_begin + 1u) : h; \
+    uint sg = get_sub_group_id(), lane = get_sub_group_local_id(), lid = get_local_id(0); \
+    uint q_base = q_blk + sg * 8, g = t / f, rep = h / kv; \
+    float inv_h = 1.f / (float)h; \
+    bool vec8 = ((d & 7u) == 0u); \
+    global float *t_plane = target + (split_heads ? ((size_t)h_begin * total_groups) : (size_t)0); \
+    for (uint r_loc = 0; r_loc < 64; ++r_loc) { \
+        uint qr = q_blk + r_loc; \
+        if (qr < t) { \
+            global float *trow = t_plane + ((size_t)batch * t + qr) * g; \
+            for (uint c = lid; c < g; c += 128) trow[c] = 0.f; \
+        } \
+    } \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+    uint max_qr = min(t, q_blk + 64u); \
+    uint max_vt = (max_qr / f) * f; \
+    if (max_vt == 0) return; \
+    for (uint head = h_begin; head < h_end; ++head) { \
+        uint kv_head = head / rep; \
+        if (vec8) { \
+            uint vec_per_row = d >> 3; \
+            for (uint v_idx = lid; v_idx < 64 * vec_per_row; v_idx += 128) { \
+                uint r_loc = v_idx / vec_per_row, c8 = (v_idx % vec_per_row) * 8, qr = q_blk + r_loc; \
+                vstore8(qr < t ? vload8(0, q + (((size_t)batch * t + qr) * h + head) * d + c8) : (ushort8)0, \
+                        0, slm_q + r_loc * STRIDE + c8); \
+            } \
+            if (d < (MAX_D)) { \
+                uint pad_cols = (MAX_D) - d; \
+                for (uint idx = lid; idx < 64 * pad_cols; idx += 128) \
+                    slm_q[(idx / pad_cols) * STRIDE + d + (idx % pad_cols)] = 0; \
+            } \
+        } else { \
+            for (uint idx = lid; idx < 64 * (MAX_D); idx += 128) { \
+                uint r_loc = idx / (MAX_D), qc = idx % (MAX_D), qr = q_blk + r_loc; \
+                slm_q[r_loc * STRIDE + qc] = (qr < t && qc < d) ? q[(((size_t)batch * t + qr) * h + head) * d + qc] : 0; \
+            } \
+        } \
+        float m_i[8], l_i[8], lse[8]; \
+        _Pragma("unroll") \
+        for (uint r = 0; r < 8; ++r) { m_i[r] = -INFINITY; l_i[r] = 0.f; } \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        for (uint kb = 0; kb < max_vt; kb += 32) { \
+            if (vec8) { \
+                uint vec_per_row = d >> 3; \
+                for (uint v_idx = lid; v_idx < 32 * vec_per_row; v_idx += 128) { \
+                    uint r_loc = v_idx / vec_per_row, c8 = (v_idx % vec_per_row) * 8, kr = kb + r_loc; \
+                    vstore8(kr < max_vt ? vload8(0, k + (((size_t)batch * t + kr) * kv + kv_head) * d + c8) : (ushort8)0, \
+                            0, slm_k + r_loc * STRIDE + c8); \
+                } \
+                if (d < (MAX_D)) { \
+                    uint pad_cols = (MAX_D) - d; \
+                    for (uint idx = lid; idx < 32 * pad_cols; idx += 128) \
+                        slm_k[(idx / pad_cols) * STRIDE + d + (idx % pad_cols)] = 0; \
+                } \
+            } else { \
+                for (uint idx = lid; idx < 32 * (MAX_D); idx += 128) { \
+                    uint r_loc = idx / (MAX_D), kc = idx % (MAX_D), kr = kb + r_loc; \
+                    slm_k[r_loc * STRIDE + kc] = (kr < max_vt && kc < d) ? k[(((size_t)batch * t + kr) * kv + kv_head) * d + kc] : 0; \
+                } \
+            } \
+            barrier(CLK_LOCAL_MEM_FENCE); \
+            _Pragma("unroll") \
+            for (uint step = 0; step < 2; ++step) { \
+                uint k_sub = step * 16, k_col = kb + k_sub + lane; \
+                float8 s = 0.f; \
+                _Pragma("unroll") \
+                for (uint dc = 0; dc < (MAX_DC); ++dc) { \
+                    uint kd = dc * 16; \
+                    short8 qa; \
+                    _Pragma("unroll") \
+                    for (uint r = 0; r < 8; ++r) qa[r] = as_short(slm_q[(sg * 8 + r) * STRIDE + kd + lane]); \
+                    ushort16 kb_vec; \
+                    _Pragma("unroll") \
+                    for (uint p = 0; p < 16; ++p) kb_vec[p] = slm_k[(k_sub + lane) * STRIDE + kd + p]; \
+                    s = intel_sub_group_bf16_bf16_matrix_mad_k16(qa, as_int8(kb_vec), s); \
+                } \
+                _Pragma("unroll") \
+                for (uint r = 0; r < 8; ++r) { \
+                    uint qr = q_base + r, vt = ((qr + 1) / f) * f; \
+                    float sval = (qr < t && k_col < vt) ? (bfround(s[r]) * normal) : -INFINITY; \
+                    float rmax = sub_group_reduce_max(sval); \
+                    float m_new = fmax(m_i[r], rmax); \
+                    float alpha = (m_i[r] == -INFINITY || m_new == -INFINITY) ? 0.f : exp(m_i[r] - m_new); \
+                    float pval = (m_new == -INFINITY || sval == -INFINITY) ? 0.f : exp(sval - m_new); \
+                    l_i[r] = l_i[r] * alpha + sub_group_reduce_add(pval); \
+                    m_i[r] = m_new; \
+                } \
+            } \
+            barrier(CLK_LOCAL_MEM_FENCE); \
+        } \
+        _Pragma("unroll") \
+        for (uint r = 0; r < 8; ++r) \
+            lse[r] = (l_i[r] > 0.f) ? (m_i[r] + log(l_i[r])) : -INFINITY; \
+        for (uint kb = 0; kb < max_vt; kb += 32) { \
+            if (vec8) { \
+                uint vec_per_row = d >> 3; \
+                for (uint v_idx = lid; v_idx < 32 * vec_per_row; v_idx += 128) { \
+                    uint r_loc = v_idx / vec_per_row, c8 = (v_idx % vec_per_row) * 8, kr = kb + r_loc; \
+                    vstore8(kr < max_vt ? vload8(0, k + (((size_t)batch * t + kr) * kv + kv_head) * d + c8) : (ushort8)0, \
+                            0, slm_k + r_loc * STRIDE + c8); \
+                } \
+                if (d < (MAX_D)) { \
+                    uint pad_cols = (MAX_D) - d; \
+                    for (uint idx = lid; idx < 32 * pad_cols; idx += 128) \
+                        slm_k[(idx / pad_cols) * STRIDE + d + (idx % pad_cols)] = 0; \
+                } \
+            } else { \
+                for (uint idx = lid; idx < 32 * (MAX_D); idx += 128) { \
+                    uint r_loc = idx / (MAX_D), kc = idx % (MAX_D), kr = kb + r_loc; \
+                    slm_k[r_loc * STRIDE + kc] = (kr < max_vt && kc < d) ? k[(((size_t)batch * t + kr) * kv + kv_head) * d + kc] : 0; \
+                } \
+            } \
+            barrier(CLK_LOCAL_MEM_FENCE); \
+            _Pragma("unroll") \
+            for (uint step = 0; step < 2; ++step) { \
+                uint k_sub = step * 16, k0 = kb + k_sub, k_col = k0 + lane; \
+                float8 s = 0.f; \
+                _Pragma("unroll") \
+                for (uint dc = 0; dc < (MAX_DC); ++dc) { \
+                    uint kd = dc * 16; \
+                    short8 qa; \
+                    _Pragma("unroll") \
+                    for (uint r = 0; r < 8; ++r) qa[r] = as_short(slm_q[(sg * 8 + r) * STRIDE + kd + lane]); \
+                    ushort16 kb_vec; \
+                    _Pragma("unroll") \
+                    for (uint p = 0; p < 16; ++p) kb_vec[p] = slm_k[(k_sub + lane) * STRIDE + kd + p]; \
+                    s = intel_sub_group_bf16_bf16_matrix_mad_k16(qa, as_int8(kb_vec), s); \
+                } \
+                uint cg = k_col / f; \
+                bool leader = (lane == 0u) || (((k0 + lane - 1u) / f) != cg); \
+                _Pragma("unroll") \
+                for (uint r = 0; r < 8; ++r) { \
+                    uint qr = q_base + r, vt = ((qr + 1) / f) * f; \
+                    slm_p[(sg * 8 + r) * 16 + lane] = (qr < t && k_col < vt && lse[r] > -1.e30f) \
+                        ? (exp(bfround(s[r]) * normal - lse[r]) * inv_h) : 0.f; \
+                } \
+                sub_group_barrier(CLK_LOCAL_MEM_FENCE); \
+                if (leader) { \
+                    uint j_end = lane + 1u; \
+                    while (j_end < 16u && ((k0 + j_end) / f) == cg) ++j_end; \
+                    _Pragma("unroll") \
+                    for (uint r = 0; r < 8; ++r) { \
+                        uint qr = q_base + r, vt = ((qr + 1) / f) * f; \
+                        if (qr < t && k_col < vt) { \
+                            float grp_sum = 0.f; \
+                            for (uint j = lane; j < j_end; ++j) \
+                                grp_sum += slm_p[(sg * 8 + r) * 16 + j]; \
+                            t_plane[((size_t)batch * t + qr) * g + cg] += grp_sum; \
+                        } \
+                    } \
+                } \
+                sub_group_barrier(CLK_LOCAL_MEM_FENCE); \
+            } \
+            barrier(CLK_LOCAL_MEM_FENCE); \
+        } \
+    } \
+}
+
+DEFINE_INDEX_TEACHER_XMX(64, 4, 64)
+DEFINE_INDEX_TEACHER_XMX(128, 8, 128)
+
+// 128-thread SLM-tiled XMX DPAS batched NT dot-product [batch, M=t*ih, K=w] x [batch, N=g, K=w]^T -> FP32 dots
+SIMD __attribute__((reqd_work_group_size(128,1,1)))
+kernel void index_dots_xmx(
+    global const bf *iq, global const bf *ik, global float *dots,
+    uint m, uint k, uint n) {
+    local ushort slm_a[32 * 33];
+    local ushort slm_b[32 * 33];
+    uint n0 = get_group_id(0) * 32, m0 = get_group_id(1) * 32, batch = get_group_id(2);
+    uint lid = get_local_id(0), sg = get_sub_group_id(), lane = get_sub_group_local_id();
+    uint sg_r = sg >> 1, sg_c = sg & 1;
+    iq += (size_t)batch * m * k;
+    ik += (size_t)batch * n * k;
+    dots += (size_t)batch * m * n;
+    float8 acc = 0.f;
+    for (uint kb = 0; kb < k; kb += 32) {
+        #pragma unroll
+        for (uint t = 0; t < 8; ++t) {
+            uint idx = lid + t * 128, r = idx >> 5, c = idx & 31;
+            uint gm = m0 + r, gk = kb + c;
+            slm_a[r * 33 + c] = (gm < m && gk < k) ? iq[(size_t)gm * k + gk] : 0;
+            uint bk = kb + r, bn = n0 + c;
+            slm_b[r * 33 + c] = (bk < k && bn < n) ? ik[(size_t)bn * k + bk] : 0;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        #pragma unroll
+        for (uint step = 0; step < 2; ++step) {
+            uint ko = step * 16;
+            short8 ra;
+            #pragma unroll
+            for (uint l = 0; l < 8; ++l) ra[l] = as_short(slm_a[(sg_r * 8 + l) * 33 + ko + lane]);
+            ushort16 rb;
+            #pragma unroll
+            for (uint p = 0; p < 16; ++p) rb[p] = slm_b[(ko + p) * 33 + sg_c * 16 + lane];
+            acc = intel_sub_group_bf16_bf16_matrix_mad_k16(ra, as_int8(rb), acc);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    uint gn = n0 + sg_c * 16 + lane;
+    if (gn < n) {
+        #pragma unroll
+        for (uint l = 0; l < 8; ++l) {
+            uint gm = m0 + sg_r * 8 + l;
+            if (gm < m) dots[(size_t)gm * n + gn] = acc[l];
+        }
+    }
+}
+
+SIMD kernel void f32_to_bf_n(global const float *src, global bf *dst, uint n) {
+    uint i = get_global_id(0);
+    if (i < n) dst[i] = pack(src[i]);
+}
+
+SIMD kernel void reduce_f32_planes(global const float *src, global float *dst, uint n, uint planes) {
+    uint i = get_global_id(0);
+    if (i >= n) return;
+    float s = 0.f;
+    for (uint p = 0; p < planes; ++p) s += src[(size_t)p * n + i];
+    dst[i] = s;
+}
+
 SIMD __attribute__((reqd_work_group_size(256,1,1)))
 kernel void index_choose_general(
     global const float *dots, global uchar *mask,
     uint t, uint ih, uint f, uint budget_g) {
+    local float slm_scores[2048];
     uint row = get_group_id(0), lid = get_local_id(0);
     uint q_t = row % t, g = t / f, valid = (q_t + 1) / f;
     global uchar *m_row = mask + (size_t)row * t;
+    if (valid <= budget_g) {
+        for (uint j = lid; j < g; j += 256) {
+            for (uint a = 0; a < f; ++a) {
+                uint col = j * f + a;
+                m_row[col] = (j < valid) ? (uchar)1 : (col <= q_t ? (uchar)1 : (uchar)0);
+            }
+        }
+        return;
+    }
+    if (valid <= 2048) {
+        for (uint j = lid; j < valid; j += 256) {
+            float sc = 0.f;
+            for (uint a = 0; a < ih; ++a)
+                sc += fmax(0.f, bfround(dots[((size_t)row * ih + a) * g + j]));
+            slm_scores[j] = sc;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint j = lid; j < g; j += 256) {
+            uchar keep = 0;
+            if (j < valid) {
+                float my_score = slm_scores[j];
+                uint rank = 0;
+                for (uint other = 0; other < valid; ++other) {
+                    float o_score = slm_scores[other];
+                    if (o_score > my_score || (o_score == my_score && other < j)) ++rank;
+                }
+                keep = rank < budget_g ? (uchar)1 : (uchar)0;
+            }
+            for (uint a = 0; a < f; ++a) {
+                uint col = j * f + a;
+                m_row[col] = (j < valid) ? keep : (col <= q_t ? (uchar)1 : (uchar)0);
+            }
+        }
+        return;
+    }
     for (uint j = lid; j < g; j += 256) {
         uchar keep = 0;
         if (j < valid) {
-            if (valid <= budget_g) {
-                keep = 1;
-            } else {
-                float my_score = 0.f;
+            float my_score = 0.f;
+            for (uint a = 0; a < ih; ++a)
+                my_score += fmax(0.f, bfround(dots[((size_t)row * ih + a) * g + j]));
+            uint rank = 0;
+            for (uint other = 0; other < valid; ++other) {
+                float o_score = 0.f;
                 for (uint a = 0; a < ih; ++a)
-                    my_score += fmax(0.f, bfround(dots[((size_t)row * ih + a) * g + j]));
-                uint rank = 0;
-                for (uint other = 0; other < valid; ++other) {
-                    float o_score = 0.f;
-                    for (uint a = 0; a < ih; ++a)
-                        o_score += fmax(0.f, bfround(dots[((size_t)row * ih + a) * g + other]));
-                    if (o_score > my_score || (o_score == my_score && other < j)) ++rank;
-                }
-                keep = rank < budget_g ? 1 : 0;
+                    o_score += fmax(0.f, bfround(dots[((size_t)row * ih + a) * g + other]));
+                if (o_score > my_score || (o_score == my_score && other < j)) ++rank;
             }
+            keep = rank < budget_g ? (uchar)1 : (uchar)0;
         }
         for (uint a = 0; a < f; ++a) {
             uint col = j * f + a;
-            m_row[col] = (j < valid) ? keep : (col <= q_t ? 1 : 0);
+            m_row[col] = (j < valid) ? keep : (col <= q_t ? (uchar)1 : (uchar)0);
         }
     }
 }

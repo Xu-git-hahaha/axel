@@ -14,6 +14,11 @@ struct Tensor {
     bool requires_grad;
     const Tape* tape;
     std::vector<int> shape;
+    Tensor* grad_owner=nullptr;
+    int born_vjp_index=-1;
+    bool poolable_grad=false;
+    bool retained_grad=false;
+    void retain_grad() noexcept {retained_grad=true;poolable_grad=false;}
     Tensor(int r,int c,BF16* d,BF16* g,bool req,const Tape* t,std::vector<int> s={})
         :rows(r),cols(c),data(d),grad(g),requires_grad(req),tape(t),
          shape(s.empty()?std::vector<int>{r,c}:std::move(s)) {}
@@ -50,8 +55,19 @@ class Tape {
     struct IdRange {const int32_t* ptr; int length,classes; bool allow_negative=false;};
     std::vector<IdRange> ranges;
     std::vector<int32_t> id_check;
+    std::unique_ptr<Graph> id_check_graph_;
+    uint32_t* bad_id_flag_=nullptr;
     std::set<Tensor*> inputs;
     void validate_ids();
+
+    // Static reverse-topological liveness gradient memory pool.
+    bool grad_pool_active_=false;
+    std::multimap<size_t,BF16*> grad_pool_;
+    std::map<BF16*,size_t> grad_buf_sizes_;
+    BF16* acquire_grad_buf(size_t bytes);
+    void release_grad_buf(BF16* ptr);
+    BF16* ensure_grad(Tensor& x);
+    void recycle_dead_grads(int completed_vjp_idx);
     int iteration=0;
     bool ready=false;
     bool forward_ready=false;
@@ -213,7 +229,7 @@ public:
     void compile_forward(Tensor& output);
     void mse(Tensor& prediction,const float* targets);
     void token_loss(Tensor& logits,const int32_t* labels);
-    void linear_token_loss(Tensor& hidden,Tensor& weight,const int32_t* labels,int chunk_rows=1024);
+    void linear_token_loss(Tensor& hidden,Tensor& weight,const int32_t* labels,int chunk_rows=0);
     void cross_entropy(Tensor& logits,const int32_t* labels);
     void set_lr(double lr);
     void clear_lr_override();
@@ -222,6 +238,7 @@ public:
     float accumulate();
     Metrics step();
     void feed(Tensor& input,const BF16* data);
+    void feed_ids(int32_t* dst,const int32_t* host_src,int count);
     auto profile(){return graph.profile();}
     size_t commands() const {return graph.size();}
     auto& parameters() {return optimizer.parameters();}

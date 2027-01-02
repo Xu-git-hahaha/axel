@@ -805,6 +805,233 @@ void test_dropout_and_universal_ops(Device& d) {
         d.free(dutgt);
     }
 }
+
+// 8. v1.2 General Engine Optimizations: spread3_general/gather3_general, >64MB streaming conv2d + 32-plane Split-K,
+//    block-sparse FlashAttention tile skipping, auto-chunked linear_token_loss, and GPU check_id_bounds.
+void test_v12_general_engine_optimizations(Device& d) {
+    std::mt19937 rng(2029);
+    std::normal_distribution<float> dist(0.f,0.2f);
+
+    // 8a. Non-power-of-two odd spatial 3x3 conv2d (spread3_general + gather3_general) vs exact CPU FP32 reference.
+    {
+        const int B=2,H=15,W=21,C=32,Cout=32;
+        std::vector<BF16> hx(B*H*W*C);
+        std::vector<float> hw(Cout*9*C),htgt(B*H*W*Cout);
+        for(auto& v:hx)v=round_bf(dist(rng));
+        for(size_t i=0;i<hw.size();++i)hw[i]=widen(round_bf(dist(rng)));
+        for(auto& v:htgt)v=dist(rng);
+        auto* dtgt=d.array<float>(htgt.size());
+        d.transfer(dtgt,htgt.data(),htgt.size()*4);
+
+        Tape t(d);
+        auto& x=t.input(B*H*W,C,true);
+        auto& f=t.parameter(Cout,9*C,hw.data());
+        t.feed(x,hx.data());
+        auto& y=t.conv2d(x,f,H,W,3,1,1);
+        t.mse(y,dtgt);
+        auto m=t.step();
+        check_cond(std::isfinite(m.loss) && m.grad_norm>0.f,"spread3_general step failed");
+
+        std::vector<BF16> hy(y.size()),hdx(x.size());
+        d.transfer(hy.data(),y.data,hy.size()*2);
+        d.transfer(hdx.data(),x.grad,hdx.size()*2);
+
+        std::vector<float> ref_y(y.size(),0.f),ref_dy(y.size(),0.f),ref_dx(x.size(),0.f);
+        for(int b=0;b<B;++b)
+            for(int r=0;r<H;++r)
+                for(int c0=0;c0<W;++c0) {
+                    int out_row=(b*H+r)*W+c0;
+                    for(int co=0;co<Cout;++co) {
+                        float acc=0.f;
+                        for(int ki=0;ki<3;++ki)
+                            for(int kj=0;kj<3;++kj) {
+                                int ir=r+ki-1,ic=c0+kj-1;
+                                if(ir>=0 && ir<H && ic>=0 && ic<W) {
+                                    int in_row=(b*H+ir)*W+ic;
+                                    int tap=ki*3+kj;
+                                    for(int ci=0;ci<C;++ci)
+                                        acc+=widen(hx[in_row*C+ci])*hw[co*(9*C)+tap*C+ci];
+                                }
+                            }
+                        int oidx=out_row*Cout+co;
+                        ref_y[oidx]=acc;
+                        ref_dy[oidx]=widen(round_bf(2.f*(widen(round_bf(acc))-htgt[oidx])/float(y.size())));
+                    }
+                }
+        for(int b=0;b<B;++b)
+            for(int r=0;r<H;++r)
+                for(int c0=0;c0<W;++c0) {
+                    int out_row=(b*H+r)*W+c0;
+                    for(int co=0;co<Cout;++co) {
+                        float g=ref_dy[out_row*Cout+co];
+                        for(int ki=0;ki<3;++ki)
+                            for(int kj=0;kj<3;++kj) {
+                                int ir=r+ki-1,ic=c0+kj-1;
+                                if(ir>=0 && ir<H && ic>=0 && ic<W) {
+                                    int in_row=(b*H+ir)*W+ic;
+                                    int tap=ki*3+kj;
+                                    for(int ci=0;ci<C;++ci)
+                                        ref_dx[in_row*C+ci]+=g*hw[co*(9*C)+tap*C+ci];
+                                }
+                            }
+                    }
+                }
+        for(size_t i=0;i<hy.size();i+=19)
+            check_near(widen(hy[i]),ref_y[i],2e-2f,"spread3_general forward mismatch");
+        for(size_t i=0;i<hdx.size();i+=19)
+            check_near(widen(hdx[i]),ref_dx[i],2e-2f,"gather3_general backward mismatch");
+        d.free(dtgt);
+    }
+
+    // 8b. High-res >64MB zero-persistent-im2col streaming conv2d + 32-plane Split-K & gradient liveness pooling.
+    {
+        d.trim_cache();
+        size_t base_mem=d.allocated_bytes();
+        const int B=8,H=112,W=112,C=64; // rows = 100352, pitch = 576 -> 115.6 MB patch matrix (> 64 MB)!
+        std::vector<float> hw(C*9*C),hg(C,1.f),hb(C,0.f),htgt(B*H*W*C,0.f);
+        for(auto& v:hw)v=dist(rng)*0.1f;
+        std::vector<BF16> hx(B*H*W*C);
+        for(size_t i=0;i<hx.size();++i)hx[i]=round_bf(float(int(i%13)-6)*0.05f);
+        auto* dtgt=d.array<float>(htgt.size());
+        d.transfer(dtgt,htgt.data(),htgt.size()*4);
+
+        {
+            Tape t(d);
+            auto& x=t.input(B*H*W,C,true);
+            auto& f1=t.parameter(C,9*C,hw.data());
+            auto& f2=t.parameter(C,9*C,hw.data());
+            auto& f3=t.parameter(C,9*C,hw.data());
+            auto& g1=t.scale(C,hg.data());
+            auto& b1=t.scale(C,hb.data());
+            t.feed(x,hx.data());
+            auto& h1=t.relu(t.conv2d(x,f1,H,W,3,1,1));
+            h1.retain_grad();
+            auto& h2=t.relu(t.conv2d(h1,f2,H,W,3,1,1));
+            auto& h3=t.batch_norm(t.conv2d(h2,f3,H,W,3,1,1),g1,b1,1e-5f,nullptr,nullptr,0.1f,{&h1,true});
+            t.mse(h3,dtgt);
+            auto m=t.step();
+            size_t used_mb=(d.allocated_bytes()-base_mem)/(1024*1024);
+            // Without streaming im2col + grad pooling, 3 layers of 115.6 MB data + grad would exceed 800 MB!
+            check_cond(std::isfinite(m.loss) && m.grad_norm>0.f && used_mb<500,
+                       "High-res streaming conv2d + liveness pool VRAM/convergence check failed");
+            check_cond(h1.grad!=nullptr && h2.grad==nullptr,
+                       "Tensor::retain_grad() vs pooled intermediate grad contract failed");
+        }
+        d.free(dtgt);
+    }
+
+    // 8c. Block-sparse FlashAttention 3-state tile skipping (non-multiple-of-64 T=160, sparse window mask) vs CPU ref.
+    {
+        const int T=160,H=4,KV=2,D=64;
+        std::vector<BF16> hq(T*H*D),hk(T*KV*D),hv(T*KV*D);
+        for(auto& v:hq)v=round_bf(dist(rng));
+        for(auto& v:hk)v=round_bf(dist(rng));
+        for(auto& v:hv)v=round_bf(dist(rng));
+        std::vector<uint8_t> hmask(T*T,0);
+        // Local window of 24 + block sink [0..16): leaves majority of 32x32 tiles completely empty (state 0)!
+        for(int r=0;r<T;++r)
+            for(int c=0;c<=r;++c)
+                if(c<16 || r-c<24)hmask[r*T+c]=1;
+        std::vector<float> htgt(T*H*D);
+        for(auto& v:htgt)v=dist(rng);
+        auto* dmask=d.array<uint8_t>(T*T);
+        auto* dtgt=d.array<float>(htgt.size());
+        d.transfer(dmask,hmask.data(),T*T);
+        d.transfer(dtgt,htgt.data(),htgt.size()*4);
+
+        Tape t(d);
+        auto& q=t.input(T,H*D,true);
+        auto& k=t.input(T,KV*D,true);
+        auto& v=t.input(T,KV*D,true);
+        t.feed(q,hq.data());t.feed(k,hk.data());t.feed(v,hv.data());
+        auto& out=t.flash_attention(q,k,v,T,D,true,dmask);
+        t.mse(out,dtgt);
+        t.step();
+
+        std::vector<BF16> hout(T*H*D),hdq(T*H*D),hdk(T*KV*D);
+        d.transfer(hout.data(),out.data,hout.size()*2);
+        d.transfer(hdq.data(),q.grad,hdq.size()*2);
+        d.transfer(hdk.data(),k.grad,hdk.size()*2);
+
+        float scale=1.f/std::sqrt(float(D));
+        int rep=H/KV;
+        std::vector<float> ref_out(T*H*D,0.f),ref_dq(T*H*D,0.f),ref_dk(T*KV*D,0.f),dy(T*H*D);
+        for(int r=0;r<T;++r) {
+            for(int h=0;h<H;++h) {
+                int kvh=h/rep;
+                std::vector<float> p(T,0.f);
+                float mx=-1e30f;
+                for(int c=0;c<=r;++c) {
+                    if(!hmask[r*T+c])continue;
+                    float dot=0.f;
+                    for(int j=0;j<D;++j)dot+=widen(hq[r*H*D+h*D+j])*widen(hk[c*KV*D+kvh*D+j]);
+                    p[c]=dot*scale;
+                    mx=std::max(mx,p[c]);
+                }
+                float se=0.f;
+                for(int c=0;c<=r;++c)if(hmask[r*T+c]){p[c]=std::exp(p[c]-mx);se+=p[c];}
+                for(int c=0;c<=r;++c)if(hmask[r*T+c])p[c]/=se;
+                for(int j=0;j<D;++j) {
+                    float o=0.f;
+                    for(int c=0;c<=r;++c)if(hmask[r*T+c])o+=p[c]*widen(hv[c*KV*D+kvh*D+j]);
+                    int idx=r*H*D+h*D+j;
+                    ref_out[idx]=o;
+                    dy[idx]=widen(round_bf(2.f*(widen(round_bf(o))-htgt[idx])/float(T*H*D)));
+                }
+                float dsum=0.f;
+                for(int j=0;j<D;++j)dsum+=widen(round_bf(ref_out[r*H*D+h*D+j]))*dy[r*H*D+h*D+j];
+                for(int c=0;c<=r;++c) {
+                    if(!hmask[r*T+c])continue;
+                    float dp=0.f;
+                    for(int j=0;j<D;++j)dp+=dy[r*H*D+h*D+j]*widen(hv[c*KV*D+kvh*D+j]);
+                    float ds=p[c]*(dp-dsum)*scale;
+                    for(int j=0;j<D;++j) {
+                        ref_dq[r*H*D+h*D+j]+=ds*widen(hk[c*KV*D+kvh*D+j]);
+                        ref_dk[c*KV*D+kvh*D+j]+=ds*widen(hq[r*H*D+h*D+j]);
+                    }
+                }
+            }
+        }
+        for(int i=0;i<T*H*D;i+=17) {
+            check_near(widen(hout[i]),ref_out[i],1.5e-2f,"Block-sparse FlashAttention forward mismatch");
+            check_near(widen(hdq[i]),ref_dq[i],1.5e-2f,"Block-sparse FlashAttention dQ mismatch");
+        }
+        for(int i=0;i<T*KV*D;i+=17)
+            check_near(widen(hdk[i]),ref_dk[i],1.5e-2f,"Block-sparse FlashAttention dK mismatch");
+        d.free(dmask);d.free(dtgt);
+    }
+
+    // 8d. Auto-chunked linear_token_loss (default chunk_rows=0), feed_ids, and GPU check_id_bounds (>1024 IDs).
+    {
+        const int T=2048,D=64,V=384;
+        std::vector<float> hw(V*D);
+        for(auto& v:hw)v=dist(rng);
+        std::vector<int32_t> hin(T),hlbl(T);
+        for(int i=0;i<T;++i){hin[i]=i%V;hlbl[i]=(i+1)%V;}
+        auto *din=d.array<int32_t>(T),*dlbl=d.array<int32_t>(T);
+
+        Tape t(d);
+        auto& w=t.parameter(V,D,hw.data(),Kind::Matrix);
+        t.feed_ids(din,hin.data(),T);
+        t.feed_ids(dlbl,hlbl.data(),T);
+        auto& h=t.embedding(w,din,T);
+        t.linear_token_loss(h,w,dlbl); // chunk_rows = 0 auto-selection!
+        auto m1=t.step();
+        check_cond(std::isfinite(m1.loss) && m1.loss>0.f,"Auto-chunked linear_token_loss failed");
+
+        // Snapshot weights, inject 1 out-of-range ID at index 1999 (>1024 GPU check_id_bounds path), verify rejection!
+        std::vector<float> w_before(V*D),w_after(V*D);
+        t.parameter_entry(w).read_floats(d,w_before.data());
+        hlbl[1999]=V; // invalid class!
+        t.feed_ids(dlbl,hlbl.data(),T);
+        bool caught=false;
+        try { t.step(); } catch(const std::out_of_range&) { caught=true; }
+        check_cond(caught,"GPU check_id_bounds failed to reject out-of-range token ID");
+        t.parameter_entry(w).read_floats(d,w_after.data());
+        check_cond(w_before==w_after,"Rejected malformed batch mutated model weights");
+        d.free(din);d.free(dlbl);
+    }
+}
 } // namespace
 
 int main() try {
@@ -812,28 +1039,31 @@ int main() try {
     for(const char* m:{"core","vocab","delta","attention","vision"})
         d.load_file(m,std::string("build/")+m+".bin");
 
-    std::printf("[1/7] Ultra-deep K>=65536 Split-K, dynamic Split-K & unbound gated...\n");
+    std::printf("[1/8] Ultra-deep K>=65536 Split-K, dynamic Split-K & unbound gated...\n");
     test_gated_and_deep_split_k(d);
 
-    std::printf("[2/7] Unlocked index_mask (non-pow2, unaligned d/w, f=3, 4K context)...\n");
+    std::printf("[2/8] Unlocked index_mask (non-pow2, unaligned d/w, f=3, 4K context)...\n");
     test_unlocked_index_mask(d);
 
-    std::printf("[3/7] 2D-padded nGEN DeltaBlock (D=48/96) & varlen doc_ids + pos_ids RoPE...\n");
+    std::printf("[3/8] 2D-padded nGEN DeltaBlock (D=48/96) & varlen doc_ids + pos_ids RoPE...\n");
     test_delta_ngen_padding_and_varlen(d);
 
-    std::printf("[4/7] Shared Optimizer multi-Tape, Parameter read/write & parameterless Tape...\n");
+    std::printf("[4/8] Shared Optimizer multi-Tape, Parameter read/write & parameterless Tape...\n");
     test_shared_optimizer_and_param_io(d);
 
-    std::printf("[5/7] N-D Shape (reshape/4D permute) & >INT32_MAX chunked linear_token_loss...\n");
+    std::printf("[5/8] N-D Shape (reshape/4D permute) & >INT32_MAX chunked linear_token_loss...\n");
     test_nd_shapes_and_chunked_loss(d);
 
-    std::printf("[6/7] Frozen BatchNorm (batch=1 eval_only & frozen fine-tuning)...\n");
+    std::printf("[6/8] Frozen BatchNorm (batch=1 eval_only & frozen fine-tuning)...\n");
     test_frozen_batch_norm(d);
 
-    std::printf("[7/7] Philox O(1) GPU dropout & universal ops (softmax/reduce/where/conv1d/deconv/upsample)...\n");
+    std::printf("[7/8] Philox O(1) GPU dropout & universal ops (softmax/reduce/where/conv1d/deconv/upsample)...\n");
     test_dropout_and_universal_ops(d);
 
-    std::printf("ALL AXEL 1.1 INFRASTRUCTURE TESTS PASSED!\n");
+    std::printf("[8/8] Axel 1.2 general engine optimizations (spread3_general, streaming conv2d, sparse FlashAttn, GPU ID check)...\n");
+    test_v12_general_engine_optimizations(d);
+
+    std::printf("ALL AXEL 1.2 INFRASTRUCTURE TESTS PASSED!\n");
     return 0;
 } catch(const std::exception& e) {
     std::fprintf(stderr,"INFRA TEST FAILED: %s\n",e.what());

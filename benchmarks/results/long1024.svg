@@ -4,7 +4,7 @@
 <rect width="1200" height="460" rx="18" fill="#FFFFFF"/>
 <g font-family="DejaVu Sans,Arial,sans-serif">
 <text x="36" y="48" text-anchor="start" font-size="26" font-weight="700" fill="#18202B">Intel Arc Pro B70 · 1,024-step sustained training</text>
-<text x="36" y="78" text-anchor="start" font-size="17" font-weight="400" fill="#475569">All 1,024 steps   /   Axel 1.1   /   no smoothing</text>
+<text x="36" y="78" text-anchor="start" font-size="17" font-weight="400" fill="#475569">All 1,024 steps   /   Axel 1.2   /   no smoothing</text>
 <line x1="36" y1="99" x2="1164" y2="99" stroke="#DCE3EB" stroke-width="1"/>
 <text x="95" y="134" text-anchor="start" font-size="21" font-weight="700" fill="#18202B">ResNet-50 / CIFAR-10</text>
 <line x1="337" y1="128" x2="363" y2="128" stroke="#003F88" stroke-width="3.2"/>
